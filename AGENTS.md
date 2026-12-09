@@ -698,6 +698,10 @@ Where the crate handles key material or secrets:
 - It carries no product concept — no component catalog, no
   per-component renderers — except for `config_template`, the deliberate
   configuration template catalog exception decided in bootler RFC 0004 §4.
+  `managed_config` is a matching exception beside it: it names the `siro`
+  and `flared` packages, each with its listen key in `listen_port`, and the
+  OpenBao secret names, because taco RFC 0041 §4.5 and §3 decision 17 put
+  those rules here so that REview and roxyd apply one set of them.
   The privilege-profile vocabulary in `module_spec` (`PrivilegeProfileName`
   and the closed enums a profile is built from) and
   `SupplementaryGroup::SecurityVfio` are a second deliberate exception: the

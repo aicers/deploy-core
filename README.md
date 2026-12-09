@@ -106,6 +106,11 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
 - **bootroot_cmd** — the wrapper around the on-host PKI command.
 - **config_template** — named first-install configuration templates and the
   components that require one, with a renderer that substitutes host values.
+- **managed_config** — the rules for an external service's managed config,
+  which REview checks before sending and roxyd checks again and renders: the
+  text limits, the placeholder set and its substitution rules, the closed set
+  of secret names with the request secret limits, the text digest, and each
+  known package's listen port. It reads no environment and writes no file.
 - **registration** — service registration against the on-host PKI.
 - **roxyd_selfupdate** — the roxyd self-update rollback supervisor units as
   data: the three activation services and the deadline timer, with no renderer
@@ -130,9 +135,12 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
 
 It carries no product concept — no component catalog, no per-component
 renderers — except for **config_template**, the deliberate configuration
-template catalog exception decided in bootler RFC 0004 §4. Everything else
-remains product-neutral, so both the installer and the per-machine root daemon
-depend on it and share one implementation.
+template catalog exception decided in bootler RFC 0004 §4, and
+**managed_config**, which names the `siro` and `flared` packages (each one's
+listen key) and the OpenBao secret names because taco RFC 0041 §4.5 and §3
+decision 17 put those rules here, so that REview and roxyd apply one set of
+them. Everything else remains product-neutral, so both the installer and the
+per-machine root daemon depend on it and share one implementation.
 
 ## Build requirements
 
