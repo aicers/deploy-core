@@ -188,6 +188,10 @@ pub struct RestartWatchUnits {
 }
 
 /// Which context field a rejected unit-file-name component came from.
+///
+/// [`crate::managed_config`] reports the same three components of the log
+/// label it derives from that name, through
+/// [`ManagedConfigInputs`](crate::managed_config::ManagedConfigInputs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameField {
     /// [`RenderContext::namespace`].
@@ -583,25 +587,64 @@ fn unit_file_name(context: &RenderContext<'_>) -> Result<String, RenderError> {
 /// or `<namespace>-<service_name>-<instance>`, holding each component to the
 /// DNS-label rule as [`unit_file_name`] states.
 fn unit_file_stem(context: &RenderContext<'_>) -> Result<String, RenderError> {
-    check_label(NameField::Namespace, context.namespace)?;
-    check_label(NameField::ServiceName, context.service_name)?;
-    let Some(instance) = context.instance else {
-        return Ok(format!("{}-{}", context.namespace, context.service_name));
+    Ok(unit_stem(
+        context.namespace,
+        context.service_name,
+        context.instance,
+    )?)
+}
+
+/// A unit-file-name component that is not a DNS label, as [`unit_stem`]
+/// reports it.
+///
+/// Each caller of [`unit_stem`] maps it onto its own public error, so the
+/// derivation is shared without either caller's error vocabulary leaking into
+/// the other's.
+#[derive(Debug)]
+pub(crate) struct InvalidNameComponent {
+    /// Which input carried the offending value.
+    pub(crate) field: NameField,
+    /// The rejected value.
+    pub(crate) value: String,
+}
+
+impl From<InvalidNameComponent> for RenderError {
+    fn from(error: InvalidNameComponent) -> Self {
+        Self::InvalidNameComponent {
+            field: error.field,
+            value: error.value,
+        }
+    }
+}
+
+/// Derives `<namespace>-<service_name>` for a singleton (`instance` is `None`)
+/// or `<namespace>-<service_name>-<instance>` otherwise, after holding each
+/// component to the DNS-label rule.
+///
+/// This is the one derivation of a unit's name stem: [`render_unit`] and
+/// [`render_restart_watch`] name their files after it, and
+/// [`crate::managed_config`] names a macOS log file after it.
+pub(crate) fn unit_stem(
+    namespace: &str,
+    service_name: &str,
+    instance: Option<&str>,
+) -> Result<String, InvalidNameComponent> {
+    check_label(NameField::Namespace, namespace)?;
+    check_label(NameField::ServiceName, service_name)?;
+    let Some(instance) = instance else {
+        return Ok(format!("{namespace}-{service_name}"));
     };
     check_label(NameField::Instance, instance)?;
-    Ok(format!(
-        "{}-{}-{}",
-        context.namespace, context.service_name, instance
-    ))
+    Ok(format!("{namespace}-{service_name}-{instance}"))
 }
 
 /// Holds one file-name component to [`is_dns_label`] — the crate's existing
 /// predicate, never a second copy of the rule.
-fn check_label(field: NameField, value: &str) -> Result<(), RenderError> {
+fn check_label(field: NameField, value: &str) -> Result<(), InvalidNameComponent> {
     if is_dns_label(value) {
         Ok(())
     } else {
-        Err(RenderError::InvalidNameComponent {
+        Err(InvalidNameComponent {
             field,
             value: value.to_string(),
         })

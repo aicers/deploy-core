@@ -27,7 +27,10 @@
 //! publication receipts that package content is read and published through. It
 //! carries **no** product concept — no component catalog, no per-component
 //! renderers — except for [`config_template`], the deliberate configuration
-//! template catalog exception decided in bootler RFC 0004 §4, and the closed
+//! template catalog exception decided in bootler RFC 0004 §4, the
+//! [`managed_config`] rules, which name the Siro and `flared` packages and the
+//! `OpenBao` secret names so that `REview` and roxyd apply one set of rules (taco
+//! RFC 0041 §4.5 and §3 decision 17), and the closed
 //! privilege-profile vocabulary of [`module_spec`], which must be closed in the
 //! crate that validates and renders a unit, and the closed account sets of
 //! [`executor`], [`ServiceAccount`](executor::ServiceAccount) and
@@ -64,6 +67,7 @@ pub mod executor;
 pub(crate) mod generation;
 pub mod image;
 pub mod layout;
+pub mod managed_config;
 pub mod manifest;
 pub mod module_spec;
 pub mod package;
