@@ -239,10 +239,11 @@ pub enum RenderError {
     /// unit reaches disk.
     #[error("the declared module spec is invalid: {0}")]
     InvalidSpec(#[from] ModuleSpecError),
-    /// A host-resolved variable value cannot appear in a unit file. Package
-    /// literals were checked when the manifest was read; a hostname, a domain
-    /// or a configured path is host input and reaches the same root-executed
-    /// line.
+    /// A host-resolved variable value cannot appear in a unit file, or, for a
+    /// path [`render_restart_watch`] watches, cannot appear unchanged in its
+    /// `PathChanged=` line. Package literals were checked when the manifest
+    /// was read; a hostname, a domain or a configured path is host input and
+    /// reaches the same root-executed line.
     #[error("the resolved `{var:?}` value is not representable in a unit file: {value:?}")]
     UnrepresentableValue {
         /// The variable whose resolved value was rejected.
@@ -401,9 +402,12 @@ pub fn render_unit(
 /// [`RenderContext::namespace`], [`RenderContext::service_name`] or
 /// [`RenderContext::instance`] is not a DNS label, and
 /// [`RenderError::UnrepresentableValue`], naming [`RenderVar::CertPath`],
-/// [`RenderVar::KeyPath`] or [`RenderVar::CaBundlePath`], when the path
-/// cannot appear in a unit file — the same two rules [`render_unit`] holds
-/// those values to.
+/// [`RenderVar::KeyPath`] or [`RenderVar::CaBundlePath`], when systemd would
+/// not read the path back unchanged from its `PathChanged=` line. That is the
+/// rule [`render_unit`] holds those values to — no control character and not
+/// empty — plus what an unquoted path-taking value cannot carry: the path must
+/// be absolute and must not end in a backslash, which would continue the line
+/// onto the next directive, or in a space, which systemd strips.
 pub fn render_restart_watch(context: &RenderContext<'_>) -> Result<RestartWatchUnits, RenderError> {
     let stem = unit_file_stem(context)?;
     let watched = [
@@ -412,7 +416,7 @@ pub fn render_restart_watch(context: &RenderContext<'_>) -> Result<RestartWatchU
         (RenderVar::CaBundlePath, context.ca_bundle_path),
     ];
     for (var, value) in watched {
-        if !is_representable(value) {
+        if !systemd::is_path_representable(value) {
             return Err(RenderError::UnrepresentableValue {
                 var,
                 value: value.to_string(),
@@ -2276,6 +2280,13 @@ ExecStart=/usr/bin/systemctl try-restart clumit-security-siro-001.service
             (RenderVar::CertPath, "/a\nb"),
             (RenderVar::KeyPath, ""),
             (RenderVar::CaBundlePath, "/a\0b"),
+            // Representable, but systemd would not read these back unchanged
+            // from a `PathChanged=` line: a trailing backslash continues the
+            // line onto `Unit=`, a trailing space is stripped, and a relative
+            // path is ignored.
+            (RenderVar::CertPath, "/var/lib/a\\"),
+            (RenderVar::KeyPath, "/var/lib/a "),
+            (RenderVar::CaBundlePath, "relative/ca-bundle.pem"),
         ] {
             let mut context = siro_context();
             match var {
