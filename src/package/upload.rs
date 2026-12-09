@@ -72,10 +72,12 @@ pub fn upload_staging_bound(limits: &ContentLimits, package_len: u64) -> u64 {
 ///    [`verify_package`](crate::verify::verify_package) with that request, so
 ///    an entry of another build is
 ///    [`VerifyError::TargetMismatch`](crate::verify::VerifyError::TargetMismatch);
-/// 5. the rest of the pipeline runs against the first entry's architecture,
-///    so an entry built for another is
+/// 5. the rest of the pipeline runs against the first entry's architecture
+///    on Linux, as [`verify_contents`](super::verify_contents) does, so an
+///    entry built for another architecture is
 ///    [`ContentError::ArchitectureMismatch`] whose `expected` is the first
-///    entry's.
+///    entry's, and an entry built for macOS is
+///    [`ContentError::TargetMismatch`].
 ///
 /// Every snapshot is released and the private directory removed before this
 /// returns, on success and on refusal; the result owns metadata only. Removal
@@ -194,7 +196,7 @@ fn upload_contents<R: Read + Seek>(
             archive_offset,
             archive_len,
         },
-        identity.target_arch,
+        identity.target_arch.into(),
         limits,
     )?;
     Ok((contents, identity))

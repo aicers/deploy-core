@@ -1025,6 +1025,11 @@ fn describe(error: &ContentError) -> String {
             expected,
             actual,
         } => format!("ArchitectureMismatch {archive_path} {expected:?} {actual:?}"),
+        ContentError::TargetMismatch {
+            archive_path,
+            expected,
+            actual,
+        } => format!("TargetMismatch {archive_path} {expected:?} {actual:?}"),
         ContentError::LimitExceeded { resource, limit } => {
             format!("LimitExceeded {resource} {limit}")
         }

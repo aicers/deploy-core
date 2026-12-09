@@ -30,7 +30,7 @@ use zstd::Encoder;
 
 use crate::manifest::{
     ArchiveMember, ArtifactKind, Disposition, MIN_MANIFEST_FORMAT_VERSION, PayloadArtifact,
-    PayloadManifest, TargetArch,
+    PayloadManifest, TargetArch, TargetOs,
 };
 use crate::payload::{DetachedSignature, FORMAT_VERSION, MAGIC, ML_DSA_87_SIGNATURE_LEN, Signed};
 use crate::trust_set::{
@@ -345,6 +345,7 @@ fn manifest_json(
             version: version.to_string(),
             commit: Some(commit.to_string()),
             target_arch: TargetArch::X86_64,
+            target_os: TargetOs::Linux,
             kind: ArtifactKind::StaticAssets,
             dispositions: [Disposition::Install].into_iter().collect(),
             archive_path: member_name.to_string(),

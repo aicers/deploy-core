@@ -16,6 +16,11 @@
 //!   host-resolved value into the directive text a unit file carries. Its only
 //!   production caller is [`crate::render`].
 //!
+//! A path-taking directive such as `PathChanged=` holds its value unquoted, so
+//! it has its own crate-internal pair: `is_path_representable` refuses what
+//! that unquoted value cannot carry unchanged, and `render_path` serializes
+//! the rest.
+//!
 //! Exactly one copy of these rules exists, because two repositories render
 //! bytes from the same record and any second copy is a silent divergence.
 
@@ -90,6 +95,42 @@ pub fn render(value: UnitValue<'_>) -> String {
     }
 }
 
+/// Reports whether `raw` survives systemd's parsing unchanged as the whole
+/// value of a path-taking directive, such as a `.path` unit's
+/// `PathChanged=`, once [`render_path`] has serialized it.
+///
+/// That value is neither quoted nor unescaped, so beyond [`is_representable`]
+/// three more things change what systemd reads, and each is refused:
+///
+/// - a line ending in a backslash continues onto the next line, so the
+///   backslash turns into a space and the following directive is joined onto
+///   the path. Every trailing backslash is refused, although an even run
+///   would survive, so the rule needs no counting;
+/// - leading and trailing whitespace is stripped from the value. A trailing
+///   space is refused; a leading one is covered by the next rule;
+/// - a value that is not absolute is ignored with a warning, which leaves the
+///   path unwatched, so the value must start with `/`.
+///
+/// systemd also simplifies the path — collapsing `//`, dropping `/./` and a
+/// trailing `/` — which names the same file, so that is not refused.
+#[must_use]
+pub(crate) fn is_path_representable(raw: &str) -> bool {
+    is_representable(raw) && raw.starts_with('/') && !raw.ends_with(['\\', ' '])
+}
+
+/// Renders one resolved path as the whole value of a path-taking directive,
+/// such as a `.path` unit's `PathChanged=`, without its directive name.
+///
+/// systemd takes that value as it stands — no quoting and no unquoting — and
+/// expands specifiers in it but not variables, so the path is emitted
+/// unquoted with `%` doubled and `$` left alone, exactly as a
+/// [`UnitValue::Description`] line is. A path is held to
+/// [`is_path_representable`] before it reaches here, since nothing in this
+/// serialization can carry what that rule refuses.
+pub(crate) fn render_path(raw: &str) -> String {
+    double(raw, false)
+}
+
 /// Doubles `%` to `%%`, and `$` to `$$` when `dollars` is set.
 fn double(value: &str, dollars: bool) -> String {
     let percent_doubled = value.replace('%', "%%");
@@ -121,7 +162,114 @@ fn quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{UnitValue, is_representable, render};
+    use super::{UnitValue, is_path_representable, is_representable, render, render_path};
+
+    #[test]
+    fn a_path_value_is_unquoted_with_only_percent_doubled() {
+        assert_eq!(
+            render_path("/var/lib/clumit-security/agent/siro/cert.pem"),
+            "/var/lib/clumit-security/agent/siro/cert.pem"
+        );
+        assert_eq!(render_path("/a b/50%/$x"), "/a b/50%%/$x");
+    }
+
+    /// Reads the value systemd takes for `key` from unit-file `text`, modeling
+    /// the parts of its parser a `PathChanged=` value meets: a line ending in
+    /// an odd run of backslashes continues onto the next, with that backslash
+    /// turned into a space; the value is stripped of surrounding whitespace; a
+    /// value that is not absolute is ignored; and `%%` expands to `%`. The
+    /// path simplification systemd also applies is left out, since it names
+    /// the same file. Returns `None` when systemd would watch no path.
+    fn systemd_reads_path(text: &str, key: &str) -> Option<String> {
+        let mut logical = Vec::new();
+        let mut pending: Option<String> = None;
+        for line in text.lines() {
+            let mut joined = pending.take().unwrap_or_default();
+            joined.push_str(line);
+            let trailing = line.chars().rev().take_while(|&c| c == '\\').count();
+            if trailing % 2 == 1 {
+                joined.pop();
+                joined.push(' ');
+                pending = Some(joined);
+            } else {
+                logical.push(joined);
+            }
+        }
+        logical.extend(pending);
+        let value = logical
+            .iter()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))?
+            .trim_matches([' ', '\t']);
+        value.starts_with('/').then(|| value.replace("%%", "%"))
+    }
+
+    /// Renders `raw` the way the restart watch unit carries it, with another
+    /// directive on the following line for a continuation to swallow.
+    fn path_unit_text(raw: &str) -> String {
+        format!("[Path]\nPathChanged={}\nUnit=x.service\n", render_path(raw))
+    }
+
+    #[test]
+    fn an_accepted_path_survives_systemd_parsing_unchanged() {
+        for raw in [
+            "/var/lib/clumit-security/agent/siro/cert.pem",
+            "/a b/c",
+            "/50%/x",
+            "/%%/x",
+            "/$HOME/x",
+            "/a\\b",
+            "/a\\\\b",
+            "/a\\ /b",
+            "/\"q\"/'s'",
+            "/#;=/x",
+            "/",
+        ] {
+            assert!(is_path_representable(raw), "{raw:?} must be accepted");
+            assert_eq!(
+                systemd_reads_path(&path_unit_text(raw), "PathChanged").as_deref(),
+                Some(raw),
+                "{raw:?} does not survive"
+            );
+            // The following directive is still read on its own.
+            assert_eq!(
+                systemd_reads_path(&path_unit_text(raw), "Unit").as_deref(),
+                None,
+                "{raw:?} disturbed the next line"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_systemd_would_read_differently_is_refused() {
+        for (raw, why) in [
+            (
+                "/a\\",
+                "a continuation joins the next directive onto the path",
+            ),
+            ("/a\\\\\\", "an odd run of backslashes continues the line"),
+            (
+                "/a\\\\",
+                "an even run survives, but every trailing backslash is refused",
+            ),
+            ("/a ", "trailing whitespace is stripped"),
+            (" /a", "leading whitespace is stripped"),
+            ("a/b", "a relative path is ignored"),
+            ("./a", "a relative path is ignored"),
+            ("", "not representable at all"),
+            ("/a\nb", "not representable at all"),
+            ("/a\tb", "not representable at all"),
+        ] {
+            assert!(
+                !is_path_representable(raw),
+                "{raw:?} must be refused: {why}"
+            );
+        }
+        // The model agrees that the refused continuation case was broken.
+        assert_eq!(
+            systemd_reads_path(&path_unit_text("/a\\"), "PathChanged").as_deref(),
+            Some("/a Unit=x.service")
+        );
+    }
 
     #[test]
     fn the_rejection_half_refuses_the_unrepresentable_classes() {

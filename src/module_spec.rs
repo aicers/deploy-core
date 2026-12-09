@@ -21,16 +21,17 @@
 //! caller selects per instance at render time. A profile names its account,
 //! capabilities, memory-lock limit and groups only from closed enums too.
 //!
-//! [`validate`] enforces every rule in this module and is invoked from this
-//! crate's manifest read path, so a consumer that never links an installer
-//! still refuses a malformed spec before acting on it.
+//! [`validate_for_os`] enforces every rule in this module and is invoked from
+//! this crate's manifest read path, so a consumer that never links an
+//! installer still refuses a malformed spec before acting on it. [`validate`]
+//! is the same check for a Linux artifact.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::ArtifactKind;
+use crate::manifest::{ArtifactKind, TargetOs};
 use crate::systemd::is_representable;
 
 /// Maximum length of a DNS label, in octets.
@@ -574,6 +575,8 @@ pub struct RegistrationTemplate {
 
 /// How a module is signalled to reload renewed trust material.
 ///
+/// Two variants carry a payload and two carry none.
+///
 /// Both payloads become semantic arguments to a root-run command, so each
 /// carries a domain grammar (see [`validate`]) rather than only the
 /// systemd-representability rule. The grammars structurally exclude a leading
@@ -583,6 +586,13 @@ pub struct RegistrationTemplate {
 /// that the consumer places each in a fixed argv position of a fixed command,
 /// and that the closed enum bounds how many such strings a package contributes
 /// at all.
+///
+/// The content-free variants, [`ReloadSpec::Restart`] and [`ReloadSpec::None`],
+/// are written as the bare strings `"restart"` and `"none"` and carry nothing a
+/// consumer places in a command. Both are refused in a manifest stamped below
+/// [`CONTENT_FREE_RELOAD_FORMAT_VERSION`](crate::manifest::CONTENT_FREE_RELOAD_FORMAT_VERSION).
+/// Which reload style a consumer asks bootroot for is the consumer's mapping,
+/// not this crate's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum ReloadSpec {
@@ -596,6 +606,17 @@ pub enum ReloadSpec {
         /// Name of the container to signal.
         container: String,
     },
+    /// The module re-reads nothing in place: its unit is restarted when its
+    /// certificate, key or CA bundle changes, by the watch units
+    /// [`render_restart_watch`](crate::render::render_restart_watch) renders.
+    ///
+    /// systemd-only, so it is accepted only on a
+    /// [`TargetOs::Linux`] artifact and refused on any other with
+    /// [`ModuleSpecError::RestartOnMacos`].
+    Restart,
+    /// The module needs no signal after a renewal. Accepted on every
+    /// operating system.
+    None,
 }
 
 /// Which class of host a module is placed on.
@@ -729,31 +750,58 @@ pub enum ModuleSpecError {
     /// container-name grammar.
     #[error("reload `container` {0:?} is not a Docker container name")]
     InvalidContainerName(String),
+    /// A `restart` reload was declared on a macOS artifact. The restart is
+    /// carried out by systemd watch units, which only a Linux host runs.
+    #[error("a `restart` reload is accepted only on a Linux artifact, not a macOS one")]
+    RestartOnMacos,
 }
 
 /// Validates `spec` against every rule this module states, given the enclosing
-/// artifact's `component` and `kind`.
+/// artifact's `component` and `kind`, for a Linux artifact.
 ///
-/// Both extra parameters are load-bearing: the `package_id` rule compares
-/// against exactly the enclosing `component`, and the kind-conditional unit
-/// rule cannot be decided without the enclosing kind. Both are plain fields of
-/// the artifact being installed, not catalogue lookups.
+/// Exactly [`validate_for_os`] with [`TargetOs::Linux`]: every caller that
+/// handles only Linux artifacts — the systemd renderer among them — keeps
+/// calling this.
+///
+/// # Errors
+///
+/// As [`validate_for_os`].
+pub fn validate(
+    spec: &ModuleSpec,
+    component: &str,
+    kind: ArtifactKind,
+) -> Result<(), ModuleSpecError> {
+    validate_for_os(spec, component, kind, TargetOs::Linux)
+}
+
+/// Validates `spec` against every rule this module states, given the enclosing
+/// artifact's `component`, `kind` and `target_os`.
+///
+/// The extra parameters are load-bearing: the `package_id` rule compares
+/// against exactly the enclosing `component`, the kind-conditional unit rule
+/// cannot be decided without the enclosing kind, and the `restart` reload is
+/// refused on a macOS artifact. All three are plain fields of the artifact
+/// being installed, not catalogue lookups. This is what the manifest read path
+/// calls.
 ///
 /// The kind rule applies to declared specs only — an artifact that declares no
 /// spec is untouched and stays valid for every kind. [`PlacementClass`] needs
 /// no check here: it is closed, so a value outside the two variants never
-/// deserializes.
+/// deserializes. A macOS artifact is otherwise held to the same per-kind rules
+/// as a Linux one.
 ///
 /// # Errors
 ///
 /// Returns the [`ModuleSpecError`] variant naming the first rule violated: the
 /// kind-conditional unit rule, the unit-template shape rules, the
 /// character-rejection rule of [`crate::systemd::is_representable`], or the
-/// registration-template rules and their domain grammars.
-pub fn validate(
+/// registration-template rules and their domain grammars, the last of them
+/// [`ModuleSpecError::RestartOnMacos`].
+pub fn validate_for_os(
     spec: &ModuleSpec,
     component: &str,
     kind: ArtifactKind,
+    target_os: TargetOs,
 ) -> Result<(), ModuleSpecError> {
     match (kind, spec.unit.as_ref()) {
         (ArtifactKind::NativeBinary | ArtifactKind::ComposeBundle, None) => {
@@ -768,7 +816,7 @@ pub fn validate(
     if let Some(unit) = &spec.unit {
         validate_unit(unit)?;
     }
-    validate_registration(&spec.registration, component)
+    validate_registration(&spec.registration, component, target_os)
 }
 
 /// Validates the unit-template shape rules and the strings that become
@@ -948,6 +996,7 @@ fn validate_arg(arg: &Arg, main_pid_allowed: bool) -> Result<(), ModuleSpecError
 fn validate_registration(
     registration: &RegistrationTemplate,
     component: &str,
+    target_os: TargetOs,
 ) -> Result<(), ModuleSpecError> {
     if registration.package_id != component {
         return Err(ModuleSpecError::PackageIdMismatch {
@@ -971,6 +1020,14 @@ fn validate_registration(
                 return Err(ModuleSpecError::InvalidContainerName(container.clone()));
             }
         }
+        // The restart is carried out by systemd watch units, which no other
+        // operating system runs.
+        ReloadSpec::Restart => {
+            if target_os != TargetOs::Linux {
+                return Err(ModuleSpecError::RestartOnMacos);
+            }
+        }
+        ReloadSpec::None => {}
     }
     Ok(())
 }
@@ -1035,9 +1092,9 @@ mod tests {
         Arg, Capability, MemlockLimit, ModuleSpec, ModuleSpecError, PlacementClass,
         PrivilegeProfile, PrivilegeProfileName, RegistrationTemplate, ReloadSpec, RenderVar,
         RestartPolicy, RunAs, SupplementaryGroup, SystemdTarget, UnitTemplate,
-        UnknownPrivilegeProfileName, validate,
+        UnknownPrivilegeProfileName, validate, validate_for_os,
     };
-    use crate::manifest::ArtifactKind;
+    use crate::manifest::{ArtifactKind, TargetOs};
 
     /// `RestartSec=` value the shipped anchors carry.
     const RESTART_SEC: u32 = 5;
@@ -1385,6 +1442,114 @@ mod tests {
             assert!(
                 matches!(error, ModuleSpecError::InvalidContainerName(_)),
                 "container {bad:?} got: {error:?}"
+            );
+        }
+    }
+
+    /// Validates a registration carrying `reload` on an artifact built for
+    /// `os`.
+    fn validate_reload_on(reload: ReloadSpec, os: TargetOs) -> Result<(), ModuleSpecError> {
+        let mut declared = spec(Some(review_unit()));
+        declared.registration.reload = reload;
+        validate_for_os(&declared, "example", ArtifactKind::NativeBinary, os)
+    }
+
+    #[test]
+    fn restart_is_accepted_on_linux_and_refused_on_macos() {
+        validate_reload_on(ReloadSpec::Restart, TargetOs::Linux).expect("linux accepts restart");
+        validate_reload(ReloadSpec::Restart).expect("the linux-meaning validator accepts it");
+        let error = validate_reload_on(ReloadSpec::Restart, TargetOs::Macos)
+            .expect_err("macos refuses restart");
+        assert!(
+            matches!(error, ModuleSpecError::RestartOnMacos),
+            "got: {error:?}"
+        );
+    }
+
+    #[test]
+    fn none_is_accepted_on_both_operating_systems() {
+        for os in [TargetOs::Linux, TargetOs::Macos] {
+            validate_reload_on(ReloadSpec::None, os)
+                .unwrap_or_else(|error| panic!("{os} must accept none, got {error:?}"));
+        }
+    }
+
+    #[test]
+    fn the_content_bearing_reloads_are_held_to_their_grammars_on_macos_too() {
+        validate_reload_on(
+            ReloadSpec::Sighup {
+                process_path: "/opt/c".to_string(),
+            },
+            TargetOs::Macos,
+        )
+        .expect("a valid sighup is accepted on macos");
+        let error = validate_reload_on(
+            ReloadSpec::Sighup {
+                process_path: "c".to_string(),
+            },
+            TargetOs::Macos,
+        )
+        .expect_err("a relative path is refused on macos");
+        assert!(
+            matches!(error, ModuleSpecError::InvalidProcessPath(_)),
+            "got: {error:?}"
+        );
+    }
+
+    #[test]
+    fn restart_and_none_are_written_as_bare_strings_and_round_trip() {
+        for (reload, wire) in [
+            (ReloadSpec::Restart, r#""restart""#),
+            (ReloadSpec::None, r#""none""#),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&reload).expect("serializes"),
+                wire,
+                "{reload:?}"
+            );
+            assert_eq!(
+                serde_json::from_str::<ReloadSpec>(wire).expect("decodes"),
+                reload
+            );
+        }
+        // The content-bearing variants keep their externally tagged form.
+        assert_eq!(
+            serde_json::to_string(&ReloadSpec::Sighup {
+                process_path: "/a".to_string()
+            })
+            .expect("serializes"),
+            r#"{"sighup":{"process_path":"/a"}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ReloadSpec::DockerSighup {
+                container: "a".to_string()
+            })
+            .expect("serializes"),
+            r#"{"docker-sighup":{"container":"a"}}"#
+        );
+    }
+
+    #[test]
+    fn a_content_bearing_form_of_restart_or_none_is_refused() {
+        for wire in [
+            r#"{"restart":{}}"#,
+            r#"{"restart":"now"}"#,
+            r#"{"restart":{"process_path":"/a"}}"#,
+            r#"{"restart":[]}"#,
+            r#"{"none":{}}"#,
+            r#"{"none":1}"#,
+            r#"{"none":{"container":"a"}}"#,
+            r#""RESTART""#,
+            r#""None""#,
+        ] {
+            assert!(
+                serde_json::from_str::<ReloadSpec>(wire).is_err(),
+                "{wire} must not decode"
+            );
+            let value: serde_json::Value = serde_json::from_str(wire).expect("valid JSON");
+            assert!(
+                serde_json::from_value::<ReloadSpec>(value).is_err(),
+                "{wire} must not decode from a value"
             );
         }
     }

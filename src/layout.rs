@@ -1,10 +1,13 @@
 //! Product-neutral on-host directory layout.
 //!
 //! Every install tree is rooted at a single **namespace** (`clumit-security`,
-//! `clumit-insight`, …) under the fixed `/opt`, `/etc`, `/var/lib` prefixes.
-//! [`Layout`] derives every managed path from that namespace alone — the
-//! software, config, and variable-data directories, the module store, and the
-//! bootroot-state, roxyd-trust and release-trust subtrees. It carries **no**
+//! `clumit-insight`, …) under the fixed `/opt`, `/etc`, `/var/lib` and
+//! `/var/log` prefixes on Linux, and `/opt`, `/private/etc`,
+//! `/private/var/lib` and `/private/var/log` on macOS. [`Layout`] derives every
+//! managed path from that namespace and the target operating system alone —
+//! the software, config, variable-data and log directories, the module store,
+//! and the bootroot-state, roxyd-trust and release-trust subtrees. It carries
+//! **no**
 //! product concept (no component catalog, no ports), so an external consumer
 //! such as the on-host agent can resolve the same paths without the installer's
 //! `ProductManifest`.
@@ -14,6 +17,8 @@
 //! are reusable on their own.
 
 use std::path::{Path, PathBuf};
+
+use crate::manifest::TargetOs;
 
 /// Mode of the `/opt` and `/etc` namespace roots (RFC 0003 §7.1): root-owned,
 /// group the product account, `0751` so `clumit-roxyd` — deliberately not a member
@@ -27,6 +32,32 @@ pub const NAMESPACE_ROOT_TRAVERSE_MODE: u32 = 0o751;
 /// Mode of the `/var/lib` namespace root (RFC 0003 §7.1): `0750`, since nothing
 /// outside the namespace needs to traverse it.
 pub const NAMESPACE_ROOT_DATA_MODE: u32 = 0o750;
+/// Mode of the `/var/lib` namespace root for a namespace whose services run
+/// under an account outside the product group, such as Siro's `clumit-siro`
+/// (taco RFC 0041): `0751`, so systemd can enter that account's working
+/// directory below the root. It grants traverse to everyone else, never list.
+///
+/// Nothing in this crate applies it: the caller that knows which services a
+/// namespace runs chooses between it and [`NAMESPACE_ROOT_DATA_MODE`].
+pub const NAMESPACE_ROOT_DATA_TRAVERSE_MODE: u32 = 0o751;
+
+/// The software-directory prefix, the same on every operating system.
+const OPT_PREFIX: &str = "/opt";
+/// The Linux configuration-directory prefix.
+const LINUX_ETC_PREFIX: &str = "/etc";
+/// The Linux variable-data prefix.
+const LINUX_VAR_LIB_PREFIX: &str = "/var/lib";
+/// The Linux log prefix.
+const LINUX_VAR_LOG_PREFIX: &str = "/var/log";
+/// The macOS configuration-directory prefix, written literally rather than
+/// through the `/etc` symlink.
+const MACOS_ETC_PREFIX: &str = "/private/etc";
+/// The macOS variable-data prefix, written literally rather than through the
+/// `/var` symlink.
+const MACOS_VAR_LIB_PREFIX: &str = "/private/var/lib";
+/// The macOS log prefix, written literally rather than through the `/var`
+/// symlink.
+const MACOS_VAR_LOG_PREFIX: &str = "/private/var/log";
 
 /// The variable-data subdirectory holding the REview-accessible module store.
 pub(crate) const MODULE_STORE_SUBDIR: &str = "module-store";
@@ -93,18 +124,35 @@ pub const JOIN_GENERATION_FILE: &str = "join-generation.pkg";
 /// The on-host directory layout for one namespaced install tree.
 ///
 /// Cheap to construct and copy; every accessor returns an owned [`PathBuf`]
-/// derived from the namespace, so it borrows nothing beyond the namespace
-/// string itself.
+/// derived from the namespace and the target operating system, so it borrows
+/// nothing beyond the namespace string itself.
+///
+/// On macOS the configuration, variable-data and log directories sit under
+/// `/private`, named literally rather than through the `/etc` and `/var`
+/// symlinks, and every path derived from them follows. The software directory
+/// is `/opt/<namespace>` on both.
 #[derive(Debug, Clone, Copy)]
 pub struct Layout<'a> {
     namespace: &'a str,
+    target_os: TargetOs,
 }
 
 impl<'a> Layout<'a> {
-    /// Builds a layout rooted at `namespace` (e.g. `clumit-security`).
+    /// Builds the Linux layout rooted at `namespace` (e.g. `clumit-security`).
+    ///
+    /// Exactly [`Layout::for_target_os`] with [`TargetOs::Linux`].
     #[must_use]
     pub fn new(namespace: &'a str) -> Self {
-        Self { namespace }
+        Self::for_target_os(namespace, TargetOs::Linux)
+    }
+
+    /// Builds the layout rooted at `namespace` on a host running `target_os`.
+    #[must_use]
+    pub fn for_target_os(namespace: &'a str, target_os: TargetOs) -> Self {
+        Self {
+            namespace,
+            target_os,
+        }
     }
 
     /// Returns the namespace this layout is rooted at.
@@ -113,23 +161,52 @@ impl<'a> Layout<'a> {
         self.namespace
     }
 
-    /// Returns the default software directory (`/opt/clumit-<product>`).
+    /// Returns the operating system this layout resolves paths for.
+    #[must_use]
+    pub fn target_os(&self) -> TargetOs {
+        self.target_os
+    }
+
+    /// Returns the default software directory (`/opt/clumit-<product>`), the
+    /// same on every operating system.
     #[must_use]
     pub fn opt_dir(&self) -> PathBuf {
-        PathBuf::from("/opt").join(self.namespace)
+        PathBuf::from(OPT_PREFIX).join(self.namespace)
     }
 
-    /// Returns the default configuration directory (`/etc/clumit-<product>`),
-    /// home of the root-owned `secrets.json` (RFC 0001 §4/§7).
+    /// Returns the default configuration directory (`/etc/clumit-<product>`,
+    /// or `/private/etc/clumit-<product>` on macOS), home of the root-owned
+    /// `secrets.json` (RFC 0001 §4/§7).
     #[must_use]
     pub fn etc_dir(&self) -> PathBuf {
-        PathBuf::from("/etc").join(self.namespace)
+        let prefix = match self.target_os {
+            TargetOs::Linux => LINUX_ETC_PREFIX,
+            TargetOs::Macos => MACOS_ETC_PREFIX,
+        };
+        PathBuf::from(prefix).join(self.namespace)
     }
 
-    /// Returns the default variable-data directory (`/var/lib/clumit-<product>`).
+    /// Returns the default variable-data directory
+    /// (`/var/lib/clumit-<product>`, or `/private/var/lib/clumit-<product>` on
+    /// macOS).
     #[must_use]
     pub fn var_dir(&self) -> PathBuf {
-        PathBuf::from("/var/lib").join(self.namespace)
+        let prefix = match self.target_os {
+            TargetOs::Linux => LINUX_VAR_LIB_PREFIX,
+            TargetOs::Macos => MACOS_VAR_LIB_PREFIX,
+        };
+        PathBuf::from(prefix).join(self.namespace)
+    }
+
+    /// Returns the default log directory (`/var/log/clumit-<product>`, or
+    /// `/private/var/log/clumit-<product>` on macOS).
+    #[must_use]
+    pub fn log_dir(&self) -> PathBuf {
+        let prefix = match self.target_os {
+            TargetOs::Linux => LINUX_VAR_LOG_PREFIX,
+            TargetOs::Macos => MACOS_VAR_LOG_PREFIX,
+        };
+        PathBuf::from(prefix).join(self.namespace)
     }
 
     /// Returns the REview-accessible module-store directory
@@ -318,7 +395,148 @@ pub struct RoxydMaterialPaths {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOIN_GENERATION_FILE, Layout, RELEASE_TRUST_SUBDIR, REQUIRE_TRUST_PIN_MARKER};
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        JOIN_GENERATION_FILE, Layout, NAMESPACE_ROOT_DATA_MODE, NAMESPACE_ROOT_DATA_TRAVERSE_MODE,
+        NAMESPACE_ROOT_TRAVERSE_MODE, RELEASE_TRUST_SUBDIR, REQUIRE_TRUST_PIN_MARKER,
+    };
+    use crate::manifest::TargetOs;
+
+    /// Every accessor of `layout` that takes no argument but a generation,
+    /// by name, evaluated at generation 7 where one is needed.
+    fn accessors(layout: &Layout<'_>) -> Vec<(&'static str, PathBuf)> {
+        vec![
+            ("opt_dir", layout.opt_dir()),
+            ("etc_dir", layout.etc_dir()),
+            ("var_dir", layout.var_dir()),
+            ("log_dir", layout.log_dir()),
+            ("module_store_dir", layout.module_store_dir()),
+            ("bootroot_state_dir", layout.bootroot_state_dir()),
+            ("bootroot_secrets_dir", layout.bootroot_secrets_dir()),
+            ("bootroot_ca_root_path", layout.bootroot_ca_root_path()),
+            ("roxyd_tls_dir", layout.roxyd_tls_dir()),
+            ("roxyd_active_dir", layout.roxyd_active_dir()),
+            ("roxyd_generation_dir", layout.roxyd_generation_dir(7)),
+            ("release_trust_dir", layout.release_trust_dir()),
+            (
+                "release_trust_active_dir",
+                layout.release_trust_active_dir(),
+            ),
+            (
+                "release_trust_generation_dir",
+                layout.release_trust_generation_dir(7),
+            ),
+            ("require_pin_marker", layout.require_pin_marker()),
+            ("join_generation_path", layout.join_generation_path()),
+            (
+                "roxyd_client_anchor_path",
+                layout.roxyd_client_anchor_path(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_linux_layout_keeps_every_existing_path() {
+        let expected = [
+            ("opt_dir", "/opt/clumit-security"),
+            ("etc_dir", "/etc/clumit-security"),
+            ("var_dir", "/var/lib/clumit-security"),
+            ("log_dir", "/var/log/clumit-security"),
+            ("module_store_dir", "/var/lib/clumit-security/module-store"),
+            ("bootroot_state_dir", "/var/lib/clumit-security/bootroot"),
+            (
+                "bootroot_secrets_dir",
+                "/var/lib/clumit-security/bootroot/secrets",
+            ),
+            (
+                "bootroot_ca_root_path",
+                "/var/lib/clumit-security/bootroot/secrets/certs/root_ca.crt",
+            ),
+            ("roxyd_tls_dir", "/etc/clumit-security/roxyd-tls"),
+            ("roxyd_active_dir", "/etc/clumit-security/roxyd-tls/active"),
+            (
+                "roxyd_generation_dir",
+                "/etc/clumit-security/roxyd-tls/gen-7",
+            ),
+            ("release_trust_dir", "/etc/clumit-security/release-trust"),
+            (
+                "release_trust_active_dir",
+                "/etc/clumit-security/release-trust/active",
+            ),
+            (
+                "release_trust_generation_dir",
+                "/etc/clumit-security/release-trust/gen-7",
+            ),
+            (
+                "require_pin_marker",
+                "/etc/clumit-security/release-trust/require-trust-pin",
+            ),
+            (
+                "join_generation_path",
+                "/etc/clumit-security/release-trust/join-generation.pkg",
+            ),
+            (
+                "roxyd_client_anchor_path",
+                "/etc/clumit-security/roxyd-tls/client-anchor.pem",
+            ),
+        ];
+        let new = Layout::new("clumit-security");
+        let linux = Layout::for_target_os("clumit-security", TargetOs::Linux);
+        assert_eq!(new.target_os(), TargetOs::Linux);
+        for layout in [new, linux] {
+            let actual = accessors(&layout);
+            assert_eq!(actual.len(), expected.len());
+            for ((name, path), (expected_name, expected_path)) in actual.iter().zip(expected) {
+                assert_eq!(*name, expected_name);
+                assert_eq!(path, Path::new(expected_path), "{name}");
+            }
+            let material = layout.roxyd_material_in(&layout.roxyd_active_dir());
+            assert_eq!(
+                material.cert,
+                Path::new("/etc/clumit-security/roxyd-tls/active/roxyd-cert.pem")
+            );
+        }
+    }
+
+    #[test]
+    fn the_macos_layout_moves_etc_var_and_log_under_private() {
+        let layout = Layout::for_target_os("clumit-security", TargetOs::Macos);
+        assert_eq!(layout.target_os(), TargetOs::Macos);
+        assert_eq!(layout.opt_dir(), Path::new("/opt/clumit-security"));
+        assert_eq!(layout.etc_dir(), Path::new("/private/etc/clumit-security"));
+        assert_eq!(
+            layout.var_dir(),
+            Path::new("/private/var/lib/clumit-security")
+        );
+        assert_eq!(
+            layout.log_dir(),
+            Path::new("/private/var/log/clumit-security")
+        );
+
+        // Every derived accessor follows its root: the Linux path with the
+        // `/etc` or `/var` prefix moved under `/private`, and nothing else.
+        let linux = accessors(&Layout::new("clumit-security"));
+        for ((name, path), (_, linux_path)) in accessors(&layout).into_iter().zip(linux) {
+            let expected = if linux_path.starts_with("/opt") {
+                linux_path
+            } else {
+                Path::new("/private").join(
+                    linux_path
+                        .strip_prefix("/")
+                        .expect("every layout path is absolute"),
+                )
+            };
+            assert_eq!(path, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_namespace_root_modes_are_fixed() {
+        assert_eq!(NAMESPACE_ROOT_DATA_MODE, 0o750);
+        assert_eq!(NAMESPACE_ROOT_DATA_TRAVERSE_MODE, 0o751);
+        assert_eq!(NAMESPACE_ROOT_TRAVERSE_MODE, 0o751);
+    }
 
     #[test]
     fn the_release_trust_tree_is_a_sibling_of_the_mtls_tree() {

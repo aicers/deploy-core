@@ -825,7 +825,7 @@ fn check_bounded_command(command: &str) -> Result<(), RunWithInputError> {
 /// A service account bootler creates and runs components under (RFC 0003 §6).
 ///
 /// This is a closed enum rather than a wrapped string, and that is the whole
-/// point: the three accounts are fixed by the RFC and are bootler's own, never
+/// point: the accounts are fixed by the RFCs and are bootler's own, never
 /// operator configuration. Because there is no variant carrying a runtime
 /// value, and no `FromStr`/`Deserialize`/`From<String>` on this type or on
 /// [`Identity`], an account name read from operator input or off the host
@@ -843,7 +843,14 @@ pub enum ServiceAccount {
     Insight,
     /// `clumit-roxyd` — runs `roxyd`'s `bootroot-agent`.
     Roxyd,
-    /// A test-only account, so the quoting tests can push a name the three real
+    /// `clumit-siro` — runs Siro, an external service outside the product
+    /// group (taco RFC 0041).
+    ///
+    /// No manifest can name it: [`RunAs`](crate::module_spec::RunAs) offers
+    /// only root, so a caller selects it through
+    /// [`RenderContext::service_account`](crate::render::RenderContext::service_account).
+    Siro,
+    /// A test-only account, so the quoting tests can push a name the real
     /// accounts cannot express.
     ///
     /// `&'static str` rather than `String` deliberately: even this escape hatch
@@ -861,6 +868,7 @@ impl ServiceAccount {
             ServiceAccount::Security => "clumit-security",
             ServiceAccount::Insight => "clumit-insight",
             ServiceAccount::Roxyd => "clumit-roxyd",
+            ServiceAccount::Siro => "clumit-siro",
             #[cfg(any(test, feature = "test-support"))]
             ServiceAccount::Fixture(name) => name,
         }
@@ -4585,6 +4593,7 @@ mod tests {
             ServiceAccount::Security,
             ServiceAccount::Insight,
             ServiceAccount::Roxyd,
+            ServiceAccount::Siro,
         ]
         .map(ServiceAccount::as_str);
         for (_, name) in CONTAINER_ACCOUNTS {
