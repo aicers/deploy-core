@@ -19,6 +19,7 @@ use crate::image::{
 };
 use crate::manifest::{
     ArchiveMember, ArtifactKind, Disposition, PayloadArtifact, PayloadManifest, TargetArch,
+    TargetOs,
 };
 use crate::payload::{FORMAT_VERSION, MAGIC, Signed, sha256_hex};
 use crate::trust_fixture::{
@@ -164,6 +165,7 @@ pub(crate) struct Art {
     pub(crate) path: String,
     pub(crate) kind: ArtifactKind,
     pub(crate) arch: TargetArch,
+    pub(crate) os: TargetOs,
     pub(crate) bytes: Vec<u8>,
     pub(crate) image: Option<ImageDeclaration>,
     pub(crate) component: String,
@@ -177,6 +179,7 @@ impl Art {
             path: path.to_string(),
             kind,
             arch: TargetArch::X86_64,
+            os: TargetOs::Linux,
             bytes,
             image: None,
             component: COMPONENT.to_string(),
@@ -238,12 +241,18 @@ impl Art {
         self
     }
 
+    pub(crate) fn on_os(mut self, os: TargetOs) -> Art {
+        self.os = os;
+        self
+    }
+
     pub(crate) fn artifact(&self) -> PayloadArtifact {
         PayloadArtifact {
             component: self.component.clone(),
             version: self.version.clone(),
             commit: Some(self.commit.clone()),
             target_arch: self.arch,
+            target_os: self.os,
             kind: self.kind,
             dispositions: BTreeSet::from([Disposition::Install]),
             archive_path: self.path.clone(),
@@ -269,6 +278,33 @@ pub(crate) fn manifest(arts: &[Art]) -> PayloadManifest {
 
 pub(crate) fn manifest_bytes(arts: &[Art]) -> Vec<u8> {
     serde_json::to_vec(&manifest(arts)).expect("a manifest serializes")
+}
+
+/// `arts`' manifest as JSON at `format_version` 10, each artifact naming the
+/// operating system its [`Art`] is built for: the producer still stamps 9,
+/// which cannot name macOS, so the document is rewritten rather than built.
+pub(crate) fn format_ten_manifest_bytes(arts: &[Art]) -> Vec<u8> {
+    let linux: Vec<Art> = arts
+        .iter()
+        .cloned()
+        .map(|art| art.on_os(TargetOs::Linux))
+        .collect();
+    let mut value: Value = serde_json::to_value(manifest(&linux)).expect("a manifest serializes");
+    value["format_version"] = Value::from(crate::manifest::TARGET_OS_FORMAT_VERSION);
+    let artifacts = value["artifacts"]
+        .as_array_mut()
+        .expect("a manifest carries an artifact list");
+    for (artifact, art) in artifacts.iter_mut().zip(arts) {
+        if art.os != TargetOs::Linux {
+            artifact["target_os"] = Value::from(art.os.as_str());
+        }
+    }
+    serde_json::to_vec(&value).expect("json serializes")
+}
+
+/// A signed package whose manifest is [`format_ten_manifest_bytes`].
+pub(crate) fn format_ten_package(signer: &Signer, arts: &[Art]) -> Vec<u8> {
+    signer.container(&format_ten_manifest_bytes(arts), &archive(arts))
 }
 
 /// `arts`' manifest as JSON at `format_version` 5, with every `image` key

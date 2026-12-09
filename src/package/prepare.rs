@@ -441,7 +441,7 @@ pub(super) fn validate(
     })?;
     check_statements(&parsed, request, None)
         .map_err(|error| PackageWriteError::Content(ContentError::Verify(error)))?;
-    let checked = check_contents(&parsed, archive, target_arch, limits, scope)
+    let checked = check_contents(&parsed, archive, target_arch.into(), limits, scope)
         .map_err(PackageWriteError::Content)?;
     drop(checked);
     Ok(())

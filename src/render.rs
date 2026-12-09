@@ -31,10 +31,22 @@ use crate::executor::ServiceAccount;
 use crate::manifest::ArtifactKind;
 use crate::module_spec::{
     Arg, Capability, MemlockLimit, ModuleSpec, ModuleSpecError, PlacementClass,
-    PrivilegeProfileName, RenderVar, RunAs, SupplementaryGroup, UnitTemplate, is_dns_label,
-    validate,
+    PrivilegeProfileName, RenderVar, RunAs, SupplementaryGroup, SystemdTarget, UnitTemplate,
+    is_dns_label, validate,
 };
 use crate::systemd::{self, UnitValue, is_representable};
+
+/// Suffix of a service unit's file name.
+const SERVICE_SUFFIX: &str = ".service";
+
+/// Suffix of a path unit's file name.
+const PATH_SUFFIX: &str = ".path";
+
+/// What a restart watch unit's file name adds to its main unit's stem.
+const RESTART_WATCH_INFIX: &str = "-cert-restart";
+
+/// The `systemctl` a restart watch service runs.
+const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
 /// Operator-facing reason a [`PlacementClass::CoreHosts`] artifact is refused.
 const CORE_HOSTS_REASON: &str = "this host is not assigned the artifact's component";
@@ -154,11 +166,25 @@ pub struct RenderContext<'a> {
 /// This crate produces both and writes neither.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedUnit {
-    /// The unit file's name, `<namespace>-<service_name>.service` or
-    /// `<namespace>-<service_name>-<instance>.service`.
+    /// The unit file's name: `<namespace>-<service_name>.service` or
+    /// `<namespace>-<service_name>-<instance>.service` from [`render_unit`],
+    /// and that name's stem with `-cert-restart.path` or
+    /// `-cert-restart.service` from [`render_restart_watch`].
     pub file_name: String,
     /// The unit file's whole text, trailing newline included.
     pub text: String,
+}
+
+/// The pair of root-run units that restart a module's main unit when its
+/// certificate, key or CA bundle changes, rendered by
+/// [`render_restart_watch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartWatchUnits {
+    /// The `.path` unit watching the three files.
+    pub path: RenderedUnit,
+    /// The oneshot `.service` unit the `.path` unit starts, which restarts
+    /// the main unit if it is running.
+    pub service: RenderedUnit,
 }
 
 /// Which context field a rejected unit-file-name component came from.
@@ -295,9 +321,10 @@ pub enum RenderError {
 ///
 /// The whole `spec` goes through [`crate::module_spec::validate`] at its full
 /// three-argument arity first, using [`RenderContext::component`] and
-/// [`RenderContext::kind`] — the identical function the manifest read path
-/// calls, never a narrower variant. Only then is anything rendered, so a
-/// failing spec produces no partial output.
+/// [`RenderContext::kind`] — the function the manifest read path calls, for a
+/// Linux artifact, since a systemd unit is rendered for nothing else; never a
+/// narrower variant. Only then is anything rendered, so a failing spec
+/// produces no partial output.
 ///
 /// Returns `Ok(None)` when the validated spec carries no unit template, which
 /// is the normal answer for an [`ArtifactKind::StaticAssets`] or
@@ -348,6 +375,98 @@ pub fn render_unit(
     let file_name = unit_file_name(context)?;
     let text = render_text(unit, &privileges, context)?;
     Ok(Some(RenderedUnit { file_name, text }))
+}
+
+/// Renders the watch units that restart a module's main unit after its
+/// certificate, key or CA bundle changes.
+///
+/// `<unit>` is the main unit's file name exactly as [`render_unit`] builds it
+/// from the same `context`, and `<stem>` is that name without `.service`. The
+/// pair is `<stem>-cert-restart.path`, which carries one `PathChanged=` line
+/// each for [`RenderContext::cert_path`], [`RenderContext::key_path`] and
+/// [`RenderContext::ca_bundle_path`], in that order, and
+/// `<stem>-cert-restart.service`, a oneshot that runs
+/// `/usr/bin/systemctl try-restart <unit>`. Both run as root: neither carries
+/// a `User=` line, whatever [`RenderContext::service_account`] holds.
+///
+/// Only the file-name fields and those three paths are read; every other
+/// field of `context` reaches no byte. This function renders whatever context
+/// it is given: deciding to call it, which is for a unit whose registration
+/// declares [`ReloadSpec::Restart`](crate::module_spec::ReloadSpec::Restart),
+/// is the caller's.
+///
+/// # Errors
+///
+/// Returns [`RenderError::InvalidNameComponent`] when
+/// [`RenderContext::namespace`], [`RenderContext::service_name`] or
+/// [`RenderContext::instance`] is not a DNS label, and
+/// [`RenderError::UnrepresentableValue`], naming [`RenderVar::CertPath`],
+/// [`RenderVar::KeyPath`] or [`RenderVar::CaBundlePath`], when the path
+/// cannot appear in a unit file — the same two rules [`render_unit`] holds
+/// those values to.
+pub fn render_restart_watch(context: &RenderContext<'_>) -> Result<RestartWatchUnits, RenderError> {
+    let stem = unit_file_stem(context)?;
+    let watched = [
+        (RenderVar::CertPath, context.cert_path),
+        (RenderVar::KeyPath, context.key_path),
+        (RenderVar::CaBundlePath, context.ca_bundle_path),
+    ];
+    for (var, value) in watched {
+        if !is_representable(value) {
+            return Err(RenderError::UnrepresentableValue {
+                var,
+                value: value.to_string(),
+            });
+        }
+    }
+
+    let unit = format!("{stem}{SERVICE_SUFFIX}");
+    let watch_service = format!("{stem}{RESTART_WATCH_INFIX}{SERVICE_SUFFIX}");
+    let description =
+        format!("Description=Restart {unit} after its certificate, key or CA bundle changes");
+
+    let mut path_lines = vec![
+        "[Unit]".to_string(),
+        description.clone(),
+        String::new(),
+        "[Path]".to_string(),
+    ];
+    for (_, value) in watched {
+        path_lines.push(format!("PathChanged={}", systemd::render_path(value)));
+    }
+    path_lines.extend([
+        format!("Unit={watch_service}"),
+        String::new(),
+        "[Install]".to_string(),
+        format!("WantedBy={}", SystemdTarget::MultiUser.as_unit_str()),
+    ]);
+
+    let service_lines = [
+        "[Unit]".to_string(),
+        description,
+        String::new(),
+        "[Service]".to_string(),
+        "Type=oneshot".to_string(),
+        format!("ExecStart={SYSTEMCTL} try-restart {unit}"),
+    ];
+
+    Ok(RestartWatchUnits {
+        path: RenderedUnit {
+            file_name: format!("{stem}{RESTART_WATCH_INFIX}{PATH_SUFFIX}"),
+            text: unit_text(&path_lines),
+        },
+        service: RenderedUnit {
+            file_name: watch_service,
+            text: unit_text(&service_lines),
+        },
+    })
+}
+
+/// Joins unit-file lines and ends the text with a newline.
+fn unit_text(lines: &[String]) -> String {
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
 }
 
 /// The privilege lines a unit renders with: the template's own account and
@@ -453,17 +572,21 @@ pub fn check_placement(class: PlacementClass, facts: PlacementFacts) -> Result<(
 /// The shape structurally excludes a path separator, a `..` segment and any
 /// whitespace from reaching the name of a root-executed unit file.
 fn unit_file_name(context: &RenderContext<'_>) -> Result<String, RenderError> {
+    Ok(format!("{}{SERVICE_SUFFIX}", unit_file_stem(context)?))
+}
+
+/// Builds the unit file name without its suffix, `<namespace>-<service_name>`
+/// or `<namespace>-<service_name>-<instance>`, holding each component to the
+/// DNS-label rule as [`unit_file_name`] states.
+fn unit_file_stem(context: &RenderContext<'_>) -> Result<String, RenderError> {
     check_label(NameField::Namespace, context.namespace)?;
     check_label(NameField::ServiceName, context.service_name)?;
     let Some(instance) = context.instance else {
-        return Ok(format!(
-            "{}-{}.service",
-            context.namespace, context.service_name
-        ));
+        return Ok(format!("{}-{}", context.namespace, context.service_name));
     };
     check_label(NameField::Instance, instance)?;
     Ok(format!(
-        "{}-{}-{}.service",
+        "{}-{}-{}",
         context.namespace, context.service_name, instance
     ))
 }
@@ -681,7 +804,8 @@ fn resolve_var<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        NameField, PlacementFacts, RenderContext, RenderError, check_placement, render_unit,
+        NameField, PlacementFacts, RenderContext, RenderError, check_placement,
+        render_restart_watch, render_unit,
     };
     use crate::executor::ServiceAccount;
     use crate::manifest::ArtifactKind;
@@ -2005,5 +2129,200 @@ WantedBy=multi-user.target
         let message = refusal.to_string();
         assert!(message.contains("ModuleHosts"), "got: {message}");
         assert!(message.contains("distributed modules"), "got: {message}");
+    }
+
+    #[test]
+    fn the_siro_account_renders_its_user_line() {
+        let context = RenderContext {
+            service_account: Some(ServiceAccount::Siro),
+            ..review_context()
+        };
+        let unit = rendered(&spec(Some(review_unit())), &context);
+        assert!(
+            unit.text.contains("[Service]\nUser=clumit-siro\n"),
+            "got: {}",
+            unit.text
+        );
+        assert_eq!(ServiceAccount::Siro.as_str(), "clumit-siro");
+    }
+
+    /// A Siro context: an instance-suffixed main unit and the three
+    /// certificate paths the watch units watch.
+    fn siro_context() -> RenderContext<'static> {
+        RenderContext {
+            artifact_path: "/opt/clumit-security/bin/siro",
+            config_path: "/etc/clumit-security/siro.toml",
+            data_dir: "/var/lib/clumit-security/siro",
+            instance_id: "001",
+            hostname: UNUSED,
+            domain: UNUSED,
+            cert_path: "/var/lib/clumit-security/agent/siro-001/cert.pem",
+            key_path: "/var/lib/clumit-security/agent/siro-001/key.pem",
+            ca_bundle_path: "/var/lib/clumit-security/agent/siro-001/ca-bundle.pem",
+            manager_endpoint: None,
+            service_account: Some(ServiceAccount::Siro),
+            privilege_profile: None,
+            namespace: "clumit-security",
+            service_name: "siro",
+            instance: Some("001"),
+            component: "siro",
+            kind: ArtifactKind::NativeBinary,
+        }
+    }
+
+    #[test]
+    fn the_restart_watch_units_are_rendered_byte_for_byte() {
+        let expected_path = "\
+[Unit]
+Description=Restart clumit-security-siro-001.service after its certificate, key or CA bundle changes
+
+[Path]
+PathChanged=/var/lib/clumit-security/agent/siro-001/cert.pem
+PathChanged=/var/lib/clumit-security/agent/siro-001/key.pem
+PathChanged=/var/lib/clumit-security/agent/siro-001/ca-bundle.pem
+Unit=clumit-security-siro-001-cert-restart.service
+
+[Install]
+WantedBy=multi-user.target
+";
+        let expected_service = "\
+[Unit]
+Description=Restart clumit-security-siro-001.service after its certificate, key or CA bundle changes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl try-restart clumit-security-siro-001.service
+";
+        let units = render_restart_watch(&siro_context()).expect("the context renders");
+        assert_eq!(units.path.text, expected_path);
+        assert_eq!(
+            units.path.file_name,
+            "clumit-security-siro-001-cert-restart.path"
+        );
+        assert_eq!(units.service.text, expected_service);
+        assert_eq!(
+            units.service.file_name,
+            "clumit-security-siro-001-cert-restart.service"
+        );
+        // Neither runs as the supplied account, and nothing but the name and
+        // the three paths reaches a byte.
+        for text in [&units.path.text, &units.service.text] {
+            assert!(!text.contains("User="), "got: {text}");
+            assert!(!text.contains(UNUSED), "got: {text}");
+        }
+        // Rendering twice is byte-identical.
+        assert_eq!(
+            render_restart_watch(&siro_context()).expect("renders"),
+            units
+        );
+    }
+
+    #[test]
+    fn the_restart_watch_units_name_the_unit_render_unit_names() {
+        for instance in [None, Some("001")] {
+            // `component` matches the fixture spec's package id, which
+            // `render_unit` validates and the watch units never read.
+            let context = RenderContext {
+                instance,
+                component: "example",
+                ..siro_context()
+            };
+            let main = rendered(&spec(Some(review_unit())), &context).file_name;
+            let stem = main.strip_suffix(".service").expect("a service unit");
+            let units = render_restart_watch(&context).expect("the context renders");
+            assert_eq!(units.path.file_name, format!("{stem}-cert-restart.path"));
+            assert_eq!(
+                units.service.file_name,
+                format!("{stem}-cert-restart.service")
+            );
+            assert!(
+                units.service.text.contains(&format!(
+                    "ExecStart=/usr/bin/systemctl try-restart {main}\n"
+                )),
+                "got: {}",
+                units.service.text
+            );
+            assert!(
+                units
+                    .path
+                    .text
+                    .contains(&format!("Unit={stem}-cert-restart.service\n")),
+                "got: {}",
+                units.path.text
+            );
+        }
+    }
+
+    #[test]
+    fn a_watched_path_doubles_percent_and_keeps_everything_else() {
+        let context = RenderContext {
+            cert_path: "/var/lib/a b/50%/$cert.pem",
+            ..siro_context()
+        };
+        let units = render_restart_watch(&context).expect("the context renders");
+        assert!(
+            units
+                .path
+                .text
+                .contains("\nPathChanged=/var/lib/a b/50%%/$cert.pem\n"),
+            "got: {}",
+            units.path.text
+        );
+    }
+
+    #[test]
+    fn the_restart_watch_refuses_an_unrepresentable_path() {
+        for (var, bad) in [
+            (RenderVar::CertPath, "/a\nb"),
+            (RenderVar::KeyPath, ""),
+            (RenderVar::CaBundlePath, "/a\0b"),
+        ] {
+            let mut context = siro_context();
+            match var {
+                RenderVar::CertPath => context.cert_path = bad,
+                RenderVar::KeyPath => context.key_path = bad,
+                _ => context.ca_bundle_path = bad,
+            }
+            let error = render_restart_watch(&context).expect_err("must be refused");
+            assert!(
+                matches!(
+                    error,
+                    RenderError::UnrepresentableValue {
+                        var: refused,
+                        ref value,
+                    } if refused == var && value == bad
+                ),
+                "{var:?} {bad:?} got: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_restart_watch_refuses_an_invalid_name_component() {
+        for bad in ["a/b", "..", "A", "", "-a"] {
+            let mut namespace = siro_context();
+            namespace.namespace = bad;
+            let mut service_name = siro_context();
+            service_name.service_name = bad;
+            let mut instance = siro_context();
+            instance.instance = Some(bad);
+            for (field, context) in [
+                (NameField::Namespace, namespace),
+                (NameField::ServiceName, service_name),
+                (NameField::Instance, instance),
+            ] {
+                let error = render_restart_watch(&context).expect_err("must be refused");
+                assert!(
+                    matches!(
+                        error,
+                        RenderError::InvalidNameComponent {
+                            field: refused,
+                            ref value,
+                        } if refused == field && value == bad
+                    ),
+                    "{field} {bad:?} got: {error:?}"
+                );
+            }
+        }
     }
 }

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::image::{ImageDeclaration, ImageDeclarationError};
-use crate::module_spec::{ModuleSpec, ModuleSpecError};
+use crate::module_spec::{ModuleSpec, ModuleSpecError, ReloadSpec};
 
 /// `format_version` a producer stamps into every manifest it writes.
 ///
@@ -60,7 +60,7 @@ pub const MIN_MANIFEST_FORMAT_VERSION: u32 = 3;
 /// never falls below it. A manifest naming anything newer is refused for its
 /// version alone rather than failing as an opaque decode error somewhere
 /// inside it.
-pub const MAX_MANIFEST_FORMAT_VERSION: u32 = 9;
+pub const MAX_MANIFEST_FORMAT_VERSION: u32 = 10;
 
 /// First `format_version` at which a container image artifact carries an
 /// [`ImageDeclaration`].
@@ -95,6 +95,29 @@ pub const PRIVILEGE_PROFILES_FORMAT_VERSION: u32 = 9;
 
 // As for the groups gate: a reader must understand the version it gates.
 const _: () = assert!(PRIVILEGE_PROFILES_FORMAT_VERSION <= MAX_MANIFEST_FORMAT_VERSION);
+
+/// First `format_version` at which an artifact may be built for an operating
+/// system other than Linux, through [`PayloadArtifact::target_os`].
+///
+/// A manifest stamped below it — the pre-versioned baseline included — whose
+/// artifact names [`TargetOs::Macos`] is refused, because a reader of that
+/// format would not know the key and would read the artifact as Linux. An
+/// absent key, which reads as [`TargetOs::Linux`], is what every version can
+/// express.
+pub const TARGET_OS_FORMAT_VERSION: u32 = 10;
+
+// As for the groups gate: a reader must understand the version it gates.
+const _: () = assert!(TARGET_OS_FORMAT_VERSION <= MAX_MANIFEST_FORMAT_VERSION);
+
+/// First `format_version` at which a registration may declare the
+/// content-free reloads [`ReloadSpec::Restart`] and [`ReloadSpec::None`].
+///
+/// A manifest stamped below it that declares either is refused, because a
+/// reader of that format would not know the variant.
+pub const CONTENT_FREE_RELOAD_FORMAT_VERSION: u32 = 10;
+
+// As for the groups gate: a reader must understand the version it gates.
+const _: () = assert!(CONTENT_FREE_RELOAD_FORMAT_VERSION <= MAX_MANIFEST_FORMAT_VERSION);
 
 /// Reports whether a reader ceiling of `max` may ship beside a producer stamp
 /// of `current` under the readers-first rule stated on
@@ -155,6 +178,111 @@ pub enum TargetArch {
     Aarch64,
 }
 
+/// Operating system a payload artifact is built for.
+///
+/// Spelled `linux` and `macos` in the manifest. An artifact whose entry
+/// carries no `target_os` key is a Linux artifact, and a Linux artifact is
+/// written without the key, so a Linux-only manifest's bytes do not depend on
+/// this field existing. [`TargetOs::Macos`] is refused in a manifest stamped
+/// below [`TARGET_OS_FORMAT_VERSION`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetOs {
+    /// Linux, managed by systemd (`linux`).
+    Linux,
+    /// macOS, managed by launchd (`macos`).
+    Macos,
+}
+
+impl TargetOs {
+    /// Returns the manifest spelling of this operating system.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Macos => "macos",
+        }
+    }
+}
+
+impl std::fmt::Display for TargetOs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl TargetArch {
+    /// Returns the manifest spelling of this architecture.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+        }
+    }
+}
+
+impl std::fmt::Display for TargetArch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The value an absent `target_os` key reads as.
+fn linux_target_os() -> TargetOs {
+    TargetOs::Linux
+}
+
+/// Reports whether `os` is the value an absent key reads as, so the writer
+/// omits it.
+// `skip_serializing_if` hands the field by reference, so `&TargetOs` is the
+// signature serde dictates rather than one this crate chose.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_linux_target_os(os: &TargetOs) -> bool {
+    *os == TargetOs::Linux
+}
+
+/// A host target: the operating system and the architecture an artifact must
+/// be built for to run there.
+///
+/// An artifact matches a target only when both halves agree; see
+/// [`PayloadManifest::artifacts_for`] and
+/// [`verify_contents_for_target`](crate::package::verify_contents_for_target).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TargetPlatform {
+    /// The operating system.
+    pub os: TargetOs,
+    /// The architecture.
+    pub arch: TargetArch,
+}
+
+impl TargetPlatform {
+    /// Returns the Linux target for `arch`, which is what every
+    /// architecture-only entry point of this crate means.
+    #[must_use]
+    pub fn linux(arch: TargetArch) -> Self {
+        Self {
+            os: TargetOs::Linux,
+            arch,
+        }
+    }
+
+    /// Reports whether `artifact` is built for this target: its operating
+    /// system and its architecture both agree.
+    #[must_use]
+    pub fn matches(self, artifact: &PayloadArtifact) -> bool {
+        artifact.target_platform() == self
+    }
+}
+
+impl std::fmt::Display for TargetPlatform {
+    /// Writes `<os>/<arch>` in manifest spellings, for example
+    /// `macos/aarch64`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.os, self.arch)
+    }
+}
+
 /// Kind of artifact a payload entry carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -208,6 +336,18 @@ pub struct PayloadArtifact {
     pub commit: Option<String>,
     /// Architecture the artifact is built for.
     pub target_arch: TargetArch,
+    /// Operating system the artifact is built for.
+    ///
+    /// An absent key reads as [`TargetOs::Linux`], and [`TargetOs::Linux`] is
+    /// omitted when serializing, so a Linux artifact is written exactly as it
+    /// was before the field existed. [`TargetOs::Macos`] is refused in a
+    /// manifest stamped below [`TARGET_OS_FORMAT_VERSION`], the pre-versioned
+    /// baseline included.
+    #[serde(
+        default = "linux_target_os",
+        skip_serializing_if = "is_linux_target_os"
+    )]
+    pub target_os: TargetOs,
     /// Kind of artifact.
     pub kind: ArtifactKind,
     /// One or more dispositions; the empty set is invalid.
@@ -223,7 +363,8 @@ pub struct PayloadArtifact {
     /// Optional per artifact: `None` means the package declares nothing and a
     /// consumer falls back to whatever it did before, which is the state every
     /// artifact shipping today is in. When present it is validated by
-    /// [`crate::module_spec::validate`] on every read path, so a malformed spec
+    /// [`crate::module_spec::validate_for_os`], against this artifact's
+    /// [`Self::target_os`], on every read path, so a malformed spec
     /// never reaches the root daemon that executes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<ModuleSpec>,
@@ -245,6 +386,18 @@ pub struct PayloadArtifact {
     /// manifest is the door that enforces them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageDeclaration>,
+}
+
+impl PayloadArtifact {
+    /// Returns the target this artifact is built for: its operating system
+    /// and its architecture.
+    #[must_use]
+    pub fn target_platform(&self) -> TargetPlatform {
+        TargetPlatform {
+            os: self.target_os,
+            arch: self.target_arch,
+        }
+    }
 }
 
 /// One member of the archive block, named and sized as the archive stores it.
@@ -391,6 +544,43 @@ pub enum ManifestError {
     PrivilegeProfilesBeforeFormat {
         /// `archive_path` of the offending artifact.
         archive_path: String,
+        /// The manifest's `format_version`.
+        format_version: u32,
+    },
+    /// A manifest carrying no `format_version` had an artifact built for an
+    /// operating system only [`TARGET_OS_FORMAT_VERSION`] can name.
+    #[error(
+        "manifest carries no `format_version` yet artifact `{archive_path}` is built for {target_os}"
+    )]
+    BaselineWithTargetOs {
+        /// `archive_path` of the offending artifact.
+        archive_path: String,
+        /// The operating system the artifact names.
+        target_os: TargetOs,
+    },
+    /// A manifest below [`TARGET_OS_FORMAT_VERSION`] had an artifact built for
+    /// an operating system other than Linux.
+    #[error(
+        "artifact `{archive_path}` is built for {target_os}, which manifest format version {format_version} cannot carry"
+    )]
+    TargetOsBeforeFormat {
+        /// `archive_path` of the offending artifact.
+        archive_path: String,
+        /// The operating system the artifact names.
+        target_os: TargetOs,
+        /// The manifest's `format_version`.
+        format_version: u32,
+    },
+    /// A manifest below [`CONTENT_FREE_RELOAD_FORMAT_VERSION`] had an artifact
+    /// whose registration declares a `restart` or `none` reload.
+    #[error(
+        "artifact `{archive_path}` declares a `{reload}` reload, which manifest format version {format_version} cannot carry"
+    )]
+    ReloadBeforeFormat {
+        /// `archive_path` of the offending artifact.
+        archive_path: String,
+        /// The reload's manifest spelling, `restart` or `none`.
+        reload: &'static str,
         /// The manifest's `format_version`.
         format_version: u32,
     },
@@ -629,6 +819,8 @@ struct RawArtifact {
     #[serde(default)]
     commit: Option<String>,
     target_arch: TargetArch,
+    #[serde(default = "linux_target_os")]
+    target_os: TargetOs,
     kind: ArtifactKind,
     dispositions: BTreeSet<Disposition>,
     archive_path: String,
@@ -670,6 +862,7 @@ impl RawArtifact {
                 version: self.version,
                 commit: self.commit,
                 target_arch: self.target_arch,
+                target_os: self.target_os,
                 kind: self.kind,
                 dispositions: self.dispositions,
                 archive_path: self.archive_path,
@@ -701,29 +894,78 @@ fn raw_parts(artifacts: Vec<RawArtifact>) -> Vec<(PayloadArtifact, ImageSource)>
     artifacts.into_iter().map(RawArtifact::into_parts).collect()
 }
 
-/// Refuses a unit declaring content its manifest's `format_version` is
+/// Refuses an artifact built for an operating system its manifest's
+/// `format_version` cannot name, right after the artifact's `commit` checks in
+/// `from_parts`.
+///
+/// Only [`TargetOs::Macos`] is ever refused: [`TargetOs::Linux`] is what an
+/// absent key reads as, which every version and the pre-versioned baseline can
+/// express.
+fn check_target_os_format(
+    artifact: &PayloadArtifact,
+    format_version: Option<u32>,
+) -> Result<(), ManifestError> {
+    if artifact.target_os == TargetOs::Linux {
+        return Ok(());
+    }
+    match format_version {
+        None => Err(ManifestError::BaselineWithTargetOs {
+            archive_path: artifact.archive_path.clone(),
+            target_os: artifact.target_os,
+        }),
+        Some(format_version) if format_version < TARGET_OS_FORMAT_VERSION => {
+            Err(ManifestError::TargetOsBeforeFormat {
+                archive_path: artifact.archive_path.clone(),
+                target_os: artifact.target_os,
+                format_version,
+            })
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Refuses a spec declaring content its manifest's `format_version` is
 /// stamped below, right after the spec validator in `from_parts`: non-empty
-/// supplementary groups, then non-empty privilege profiles.
+/// supplementary groups, then non-empty privilege profiles, then a
+/// content-free reload.
 fn check_spec_format(
     spec: &ModuleSpec,
     format_version: Option<u32>,
     archive_path: &str,
 ) -> Result<(), ManifestError> {
-    let (Some(format_version), Some(unit)) = (format_version, spec.unit.as_ref()) else {
+    let Some(format_version) = format_version else {
         return Ok(());
     };
-    if format_version < SUPPLEMENTARY_GROUPS_FORMAT_VERSION && !unit.supplementary_groups.is_empty()
-    {
-        return Err(ManifestError::SupplementaryGroupsBeforeFormat {
-            archive_path: archive_path.to_string(),
-            format_version,
-        });
+    if let Some(unit) = spec.unit.as_ref() {
+        if format_version < SUPPLEMENTARY_GROUPS_FORMAT_VERSION
+            && !unit.supplementary_groups.is_empty()
+        {
+            return Err(ManifestError::SupplementaryGroupsBeforeFormat {
+                archive_path: archive_path.to_string(),
+                format_version,
+            });
+        }
+        if format_version < PRIVILEGE_PROFILES_FORMAT_VERSION && !unit.privilege_profiles.is_empty()
+        {
+            return Err(ManifestError::PrivilegeProfilesBeforeFormat {
+                archive_path: archive_path.to_string(),
+                format_version,
+            });
+        }
     }
-    if format_version < PRIVILEGE_PROFILES_FORMAT_VERSION && !unit.privilege_profiles.is_empty() {
-        return Err(ManifestError::PrivilegeProfilesBeforeFormat {
-            archive_path: archive_path.to_string(),
-            format_version,
-        });
+    if format_version < CONTENT_FREE_RELOAD_FORMAT_VERSION {
+        let reload = match spec.registration.reload {
+            ReloadSpec::Restart => Some("restart"),
+            ReloadSpec::None => Some("none"),
+            ReloadSpec::Sighup { .. } | ReloadSpec::DockerSighup { .. } => None,
+        };
+        if let Some(reload) = reload {
+            return Err(ManifestError::ReloadBeforeFormat {
+                archive_path: archive_path.to_string(),
+                reload,
+                format_version,
+            });
+        }
     }
     Ok(())
 }
@@ -1003,11 +1245,14 @@ impl PayloadManifest {
     ///
     /// Returns [`ManifestError`] when an artifact carries no dispositions, uses
     /// an unsafe `archive_path`, shares an `archive_path` with another artifact,
-    /// carries no valid `commit`, declares a [`ModuleSpec`] that violates a
-    /// spec rule, declares supplementary groups the stamped format cannot
-    /// carry ([`ManifestError::SupplementaryGroupsBeforeFormat`]) or privilege
+    /// carries no valid `commit`, is built for an operating system the stamped
+    /// format cannot name ([`ManifestError::TargetOsBeforeFormat`]), declares
+    /// a [`ModuleSpec`] that violates a spec rule, declares supplementary
+    /// groups the stamped format cannot carry
+    /// ([`ManifestError::SupplementaryGroupsBeforeFormat`]), privilege
     /// profiles it cannot carry
-    /// ([`ManifestError::PrivilegeProfilesBeforeFormat`]), is a
+    /// ([`ManifestError::PrivilegeProfilesBeforeFormat`]) or a reload it
+    /// cannot carry ([`ManifestError::ReloadBeforeFormat`]), is a
     /// container image without a valid [`ImageDeclaration`]
     /// ([`ManifestError::MissingImageDeclaration`],
     /// [`ManifestError::InvalidImageDeclaration`]), or is any other kind and
@@ -1121,12 +1366,20 @@ impl PayloadManifest {
     /// supplementary groups,
     /// [`ManifestError::PrivilegeProfilesBeforeFormat`] when a unit of a
     /// manifest below [`PRIVILEGE_PROFILES_FORMAT_VERSION`] declares privilege
-    /// profiles, or any validation error [`PayloadManifest::new`] raises.
+    /// profiles, [`ManifestError::TargetOsBeforeFormat`] or
+    /// [`ManifestError::BaselineWithTargetOs`] when an artifact of a manifest
+    /// below [`TARGET_OS_FORMAT_VERSION`], or of an unversioned one, is built
+    /// for macOS, [`ManifestError::ReloadBeforeFormat`] when a registration of
+    /// a manifest below [`CONTENT_FREE_RELOAD_FORMAT_VERSION`] declares a
+    /// `restart` or `none` reload, or any validation error
+    /// [`PayloadManifest::new`] raises.
     ///
     /// The `image` key is not a term of the baseline conjunction: stage 1 is
     /// unchanged by it, and an unversioned manifest carrying one is refused at
     /// the same per-artifact point every image rule is decided, after that
-    /// artifact's other checks.
+    /// artifact's other checks. Neither is the `target_os` key: an absent key
+    /// and `linux` read alike, and `macos` on an unversioned manifest is
+    /// refused at the per-artifact point the version gate runs at.
     ///
     /// [`ManifestError::MissingArchiveMembers`] is not among the errors that
     /// closing catch-all covers: [`PayloadManifest::new`] takes its member list
@@ -1240,18 +1493,23 @@ impl PayloadManifest {
                 }
                 _ => {}
             }
+            check_target_os_format(&artifact, format_version)?;
             if let Some(spec) = &artifact.spec {
                 if format_version.is_none() {
                     return Err(ManifestError::BaselineWithSpec(
                         artifact.archive_path.clone(),
                     ));
                 }
-                crate::module_spec::validate(spec, &artifact.component, artifact.kind).map_err(
-                    |source| ManifestError::InvalidSpec {
-                        archive_path: artifact.archive_path.clone(),
-                        source,
-                    },
-                )?;
+                crate::module_spec::validate_for_os(
+                    spec,
+                    &artifact.component,
+                    artifact.kind,
+                    artifact.target_os,
+                )
+                .map_err(|source| ManifestError::InvalidSpec {
+                    archive_path: artifact.archive_path.clone(),
+                    source,
+                })?;
                 check_spec_format(spec, format_version, &artifact.archive_path)?;
             }
             // Last of this artifact's checks, and before the next artifact's
@@ -1351,6 +1609,21 @@ impl PayloadManifest {
     #[must_use]
     pub fn artifacts(&self) -> &[PayloadArtifact] {
         &self.artifacts
+    }
+
+    /// Returns the artifacts built for `target`, in manifest order: those
+    /// whose operating system and architecture both match it.
+    ///
+    /// Selection only — nothing is refused. A caller that must refuse a
+    /// package carrying any other artifact verifies it with
+    /// [`verify_contents_for_target`](crate::package::verify_contents_for_target).
+    pub fn artifacts_for(
+        &self,
+        target: TargetPlatform,
+    ) -> impl Iterator<Item = &PayloadArtifact> + use<'_> {
+        self.artifacts
+            .iter()
+            .filter(move |artifact| target.matches(artifact))
     }
 
     /// Computes the digest of the module specs this manifest declares.
@@ -1566,7 +1839,7 @@ mod tests {
         IMAGE_DECLARATION_FORMAT_VERSION, IMAGE_DIGEST_HEX_LEN, LEGACY_UNVERSIONED_FOOTER_VERSION,
         MANIFEST_FORMAT_VERSION, MAX_MANIFEST_FORMAT_VERSION, MIN_MANIFEST_FORMAT_VERSION,
         ManifestError, ModuleSpec, PRIVILEGE_PROFILES_FORMAT_VERSION, PayloadArtifact,
-        PayloadManifest, SUPPLEMENTARY_GROUPS_FORMAT_VERSION, TargetArch,
+        PayloadManifest, SUPPLEMENTARY_GROUPS_FORMAT_VERSION, TargetArch, TargetOs,
         is_pre_versioned_baseline, is_readers_first_window, is_valid_commit,
     };
     use crate::executor::ServiceAccount;
@@ -1634,6 +1907,7 @@ mod tests {
             version: "1.2.3".to_string(),
             commit: Some(GIT_COMMIT.to_string()),
             target_arch: TargetArch::X86_64,
+            target_os: TargetOs::Linux,
             kind,
             dispositions: dispositions.iter().copied().collect(),
             archive_path: archive_path.to_string(),
@@ -1913,6 +2187,7 @@ mod tests {
             version: "1.2.3".to_string(),
             commit: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
             target_arch: TargetArch::X86_64,
+            target_os: TargetOs::Linux,
             kind: ArtifactKind::NativeBinary,
             dispositions: [Disposition::Install].into_iter().collect(),
             archive_path: "bin/native".to_string(),
@@ -4269,10 +4544,12 @@ mod tests {
     mod spec_digest {
         use std::fmt::Write as _;
 
+        use super::super::CONTENT_FREE_RELOAD_FORMAT_VERSION;
         use super::super::{SPEC_DIGEST_SHORT_LEN, SpecDigest, SpecDigestParseError};
         use super::{
-            ArtifactKind, Disposition, LEGACY_UNVERSIONED_FOOTER_VERSION, ModuleSpec,
-            PayloadArtifact, PayloadManifest, artifact, entry_json, manifest_of, module_spec,
+            ArtifactKind, Disposition, LEGACY_UNVERSIONED_FOOTER_VERSION, MANIFEST_FORMAT_VERSION,
+            ModuleSpec, PayloadArtifact, PayloadManifest, artifact, entry_json, manifest_of,
+            module_spec,
         };
         use crate::module_spec::{
             Arg, Capability, MemlockLimit, PrivilegeProfile, PrivilegeProfileName,
@@ -4418,6 +4695,31 @@ mod tests {
                     EMPTY_DIGEST,
                     "{STABILITY_RULE}"
                 );
+            }
+        }
+
+        #[test]
+        fn the_content_free_reloads_enter_the_spec_digest_as_their_bare_spellings() {
+            // The same fixture read at format 10 with `restart` or `none` in
+            // place of the `docker-sighup` reload: the document changes in
+            // exactly that value, and every other byte stays golden.
+            let wire = serde_json::to_string(&fixture()).expect("serializes");
+            let docker = r#"{"docker-sighup":{"container":"example"}}"#;
+            for reload in [r#""restart""#, r#""none""#] {
+                let json = wire
+                    .replacen(
+                        &format!(r#""format_version":{MANIFEST_FORMAT_VERSION},"#),
+                        &format!(r#""format_version":{CONTENT_FREE_RELOAD_FORMAT_VERSION},"#),
+                        1,
+                    )
+                    .replacen(docker, reload, 1);
+                let manifest =
+                    PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION)
+                        .expect("the format-10 fixture parses");
+                let bytes =
+                    String::from_utf8(manifest.spec_digest_bytes()).expect("JSON is valid UTF-8");
+                assert_eq!(bytes, GOLDEN_BYTES.replacen(docker, reload, 1));
+                assert_ne!(manifest.spec_digest().to_hex(), GOLDEN_DIGEST);
             }
         }
 
@@ -4619,6 +4921,507 @@ mod tests {
                     character: 'é',
                 })
             );
+        }
+    }
+
+    /// Format 10: the target operating system on each artifact and the
+    /// content-free `restart` and `none` reloads, each refused below it on
+    /// every read door and on construction.
+    mod format_ten {
+        use super::super::{
+            CONTENT_FREE_RELOAD_FORMAT_VERSION, TARGET_OS_FORMAT_VERSION, TargetPlatform,
+        };
+        use super::{
+            ArtifactKind, Disposition, GENERATION, GIT_COMMIT, LEGACY_UNVERSIONED_FOOTER_VERSION,
+            MANIFEST_FORMAT_VERSION, MAX_MANIFEST_FORMAT_VERSION, MEMBERS_JSON,
+            MIN_MANIFEST_FORMAT_VERSION, ManifestError, ModuleSpecError, PayloadArtifact,
+            PayloadManifest, ReloadSpec, TargetArch, TargetOs, UNMARKED_FIXED_JSON,
+            VALID_EXEC_START, artifact, entry_json, entry_json_with_spec, fixed_manifest,
+            manifest_of, module_spec, refused_by_both_doors, unit_json,
+        };
+
+        /// The `target_os` member an entry gains, with its trailing comma.
+        const MACOS_KEY: &str = r#""target_os":"macos","#;
+
+        /// [`entry_json`]'s `bin/c` entry, with `target_os` set to `os` when
+        /// given, placed after `target_arch` where the writer puts it.
+        fn entry(commit: Option<&str>, os: Option<&str>) -> String {
+            let entry = entry_json("bin/c", commit);
+            match os {
+                Some(os) => entry.replacen(
+                    r#""target_arch":"x86_64","#,
+                    &format!(r#""target_arch":"x86_64","target_os":"{os}","#),
+                    1,
+                ),
+                None => entry,
+            }
+        }
+
+        /// A manifest at `version` with the one `bin/c` entry `entry`.
+        fn manifest_json(version: u32, entry: &str) -> String {
+            format!(r#"{{"format_version":{version},{MEMBERS_JSON}"artifacts":[{entry}]}}"#)
+        }
+
+        /// The `c` spec with a valid unit and `reload` as its wire reload.
+        fn spec_with_reload(reload: &str) -> String {
+            let unit = unit_json(VALID_EXEC_START);
+            format!(
+                r#"{{"unit":{unit},"registration":{{"package_id":"c","service_name":"c","reload":{reload}}},"placement":"core-hosts"}}"#
+            )
+        }
+
+        /// A manifest at `version` whose one `bin/c` entry, built for `os`
+        /// (absent when `None`), declares a spec with `reload`.
+        fn reload_manifest_json(version: u32, os: Option<&str>, reload: &str) -> String {
+            let entry = entry_json_with_spec("bin/c", Some(GIT_COMMIT), &spec_with_reload(reload));
+            let entry = match os {
+                Some(os) => entry.replacen(
+                    r#""target_arch":"x86_64","#,
+                    &format!(r#""target_arch":"x86_64","target_os":"{os}","#),
+                    1,
+                ),
+                None => entry,
+            };
+            manifest_json(version, &entry)
+        }
+
+        /// Parses `json` through both doors, asserting they agree.
+        fn accepted_by_both_doors(json: &str) -> PayloadManifest {
+            let parsed = PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION)
+                .unwrap_or_else(|error| panic!("the parse must accept {json}: {error}"));
+            let decoded = serde_json::from_str::<PayloadManifest>(json)
+                .unwrap_or_else(|error| panic!("the serde door must accept {json}: {error}"));
+            assert_eq!(parsed, decoded);
+            parsed
+        }
+
+        /// The only artifact of `manifest`.
+        fn only(manifest: &PayloadManifest) -> &PayloadArtifact {
+            let [artifact] = manifest.artifacts() else {
+                panic!("expected one artifact, got {:?}", manifest.artifacts());
+            };
+            artifact
+        }
+
+        /// A `native-binary` artifact at `archive_path` built for `os` and
+        /// `arch`.
+        fn built_for(archive_path: &str, os: TargetOs, arch: TargetArch) -> PayloadArtifact {
+            PayloadArtifact {
+                target_os: os,
+                target_arch: arch,
+                ..artifact(
+                    archive_path,
+                    ArtifactKind::NativeBinary,
+                    &[Disposition::Install],
+                )
+            }
+        }
+
+        #[test]
+        fn the_format_pair_is_nine_and_ten_and_both_gates_sit_at_ten() {
+            // Readers first: the gates are readable here and not yet stamped.
+            const _: () = assert!(TARGET_OS_FORMAT_VERSION <= MAX_MANIFEST_FORMAT_VERSION);
+            const _: () = assert!(MANIFEST_FORMAT_VERSION < TARGET_OS_FORMAT_VERSION);
+            const _: () = assert!(MANIFEST_FORMAT_VERSION < CONTENT_FREE_RELOAD_FORMAT_VERSION);
+            assert_eq!(MAX_MANIFEST_FORMAT_VERSION, 10);
+            assert_eq!(MANIFEST_FORMAT_VERSION, 9);
+            assert_eq!(TARGET_OS_FORMAT_VERSION, 10);
+            assert_eq!(CONTENT_FREE_RELOAD_FORMAT_VERSION, 10);
+        }
+
+        #[test]
+        fn an_artifact_without_a_target_os_key_reads_as_linux_at_every_version() {
+            for version in MIN_MANIFEST_FORMAT_VERSION..=MAX_MANIFEST_FORMAT_VERSION {
+                let manifest =
+                    accepted_by_both_doors(&manifest_json(version, &entry(Some(GIT_COMMIT), None)));
+                assert_eq!(
+                    only(&manifest).target_os,
+                    TargetOs::Linux,
+                    "version {version}"
+                );
+
+                // Naming Linux outright reads the same and is not a format
+                // gate: it is what the absent key already means.
+                let manifest = accepted_by_both_doors(&manifest_json(
+                    version,
+                    &entry(Some(GIT_COMMIT), Some("linux")),
+                ));
+                assert_eq!(
+                    only(&manifest).target_os,
+                    TargetOs::Linux,
+                    "version {version}"
+                );
+            }
+            let baseline = PayloadManifest::parse(
+                format!(r#"{{"artifacts":[{}]}}"#, entry(None, None)).as_bytes(),
+                LEGACY_UNVERSIONED_FOOTER_VERSION,
+            )
+            .expect("the baseline parses");
+            assert_eq!(only(&baseline).target_os, TargetOs::Linux);
+        }
+
+        #[test]
+        fn a_target_os_outside_the_vocabulary_is_refused() {
+            for refused in [r#""Macos""#, r#""windows""#, r#""""#, "null", "1"] {
+                let json = manifest_json(
+                    TARGET_OS_FORMAT_VERSION,
+                    &entry(Some(GIT_COMMIT), None).replacen(
+                        r#""target_arch":"x86_64","#,
+                        &format!(r#""target_arch":"x86_64","target_os":{refused},"#),
+                        1,
+                    ),
+                );
+                assert!(
+                    PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION)
+                        .is_err(),
+                    "target_os {refused} must not parse"
+                );
+                assert!(
+                    serde_json::from_str::<PayloadManifest>(&json).is_err(),
+                    "target_os {refused} must not decode"
+                );
+            }
+        }
+
+        #[test]
+        fn macos_is_refused_in_a_manifest_stamped_below_format_ten() {
+            let macos = entry(Some(GIT_COMMIT), Some("macos"));
+            for version in MIN_MANIFEST_FORMAT_VERSION..TARGET_OS_FORMAT_VERSION {
+                let error = refused_by_both_doors(&manifest_json(version, &macos));
+                assert!(
+                    matches!(
+                        error,
+                        ManifestError::TargetOsBeforeFormat {
+                            ref archive_path,
+                            target_os: TargetOs::Macos,
+                            format_version,
+                        } if archive_path == "bin/c" && format_version == version
+                    ),
+                    "version {version}: got {error:?}"
+                );
+            }
+
+            let manifest = accepted_by_both_doors(&manifest_json(TARGET_OS_FORMAT_VERSION, &macos));
+            assert_eq!(only(&manifest).target_os, TargetOs::Macos);
+            assert_eq!(manifest.format_version(), Some(TARGET_OS_FORMAT_VERSION));
+        }
+
+        #[test]
+        fn macos_is_refused_in_an_unversioned_baseline() {
+            let json = format!(r#"{{"artifacts":[{}]}}"#, entry(None, Some("macos")));
+            let error = PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION)
+                .expect_err("macos on the baseline must be refused");
+            assert!(
+                matches!(
+                    error,
+                    ManifestError::BaselineWithTargetOs {
+                        ref archive_path,
+                        target_os: TargetOs::Macos,
+                    } if archive_path == "bin/c"
+                ),
+                "got {error:?}"
+            );
+
+            // Linux named outright is still the baseline shape.
+            let json = format!(r#"{{"artifacts":[{}]}}"#, entry(None, Some("linux")));
+            PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION)
+                .expect("an explicit linux baseline parses");
+        }
+
+        #[test]
+        fn the_producer_refuses_macos_at_the_format_it_stamps() {
+            let macos = built_for("bin/native", TargetOs::Macos, TargetArch::Aarch64);
+            let error = manifest_of(None, vec![macos]).expect_err("format 9 cannot name macos");
+            assert!(
+                matches!(
+                    error,
+                    ManifestError::TargetOsBeforeFormat {
+                        ref archive_path,
+                        target_os: TargetOs::Macos,
+                        format_version: MANIFEST_FORMAT_VERSION,
+                    } if archive_path == "bin/native"
+                ),
+                "got {error:?}"
+            );
+        }
+
+        #[test]
+        fn a_format_ten_macos_manifest_survives_the_builder() {
+            // The builder revalidates at the manifest's own format, so a
+            // format-10 manifest keeps its macos artifact through it.
+            let json = manifest_json(
+                TARGET_OS_FORMAT_VERSION,
+                &entry(Some(GIT_COMMIT), Some("macos")),
+            );
+            let manifest = accepted_by_both_doors(&json)
+                .with_trust_set(GENERATION)
+                .expect("a format-10 manifest accepts a trust set");
+            assert_eq!(only(&manifest).target_os, TargetOs::Macos);
+        }
+
+        #[test]
+        fn a_linux_artifact_is_written_without_the_key_and_the_golden_bytes_hold() {
+            assert_eq!(
+                serde_json::to_string(&fixed_manifest(false)).expect("serializes"),
+                UNMARKED_FIXED_JSON
+            );
+            assert!(!UNMARKED_FIXED_JSON.contains("target_os"));
+
+            let linux = built_for("bin/native", TargetOs::Linux, TargetArch::X86_64);
+            let json = serde_json::to_string(&linux).expect("serializes");
+            assert!(!json.contains("target_os"), "got {json}");
+            let back: PayloadArtifact = serde_json::from_str(&json).expect("decodes");
+            assert_eq!(back, linux);
+        }
+
+        #[test]
+        fn a_macos_artifact_is_written_with_the_key_and_round_trips() {
+            let macos = built_for("bin/native", TargetOs::Macos, TargetArch::Aarch64);
+            let json = serde_json::to_string(&macos).expect("serializes");
+            assert!(
+                json.contains(r#""target_arch":"aarch64","target_os":"macos","#),
+                "got {json}"
+            );
+            let back: PayloadArtifact = serde_json::from_str(&json).expect("decodes");
+            assert_eq!(back, macos);
+
+            // And through a whole format-10 manifest, byte for byte.
+            let wire = manifest_json(
+                TARGET_OS_FORMAT_VERSION,
+                &entry(Some(GIT_COMMIT), None).replacen(
+                    r#""target_arch":"x86_64","#,
+                    &format!(r#""target_arch":"x86_64",{MACOS_KEY}"#),
+                    1,
+                ),
+            );
+            let manifest = accepted_by_both_doors(&wire);
+            let written = serde_json::to_string(&manifest).expect("serializes");
+            assert_eq!(written, wire);
+            assert_eq!(accepted_by_both_doors(&written), manifest);
+        }
+
+        #[test]
+        fn restart_and_none_are_refused_in_a_manifest_stamped_below_format_ten() {
+            for (reload, name) in [(r#""restart""#, "restart"), (r#""none""#, "none")] {
+                for version in MIN_MANIFEST_FORMAT_VERSION..CONTENT_FREE_RELOAD_FORMAT_VERSION {
+                    let error = refused_by_both_doors(&reload_manifest_json(version, None, reload));
+                    assert!(
+                        matches!(
+                            error,
+                            ManifestError::ReloadBeforeFormat {
+                                ref archive_path,
+                                reload: got,
+                                format_version,
+                            } if archive_path == "bin/c" && got == name && format_version == version
+                        ),
+                        "{name} at version {version}: got {error:?}"
+                    );
+                }
+                let manifest = accepted_by_both_doors(&reload_manifest_json(
+                    CONTENT_FREE_RELOAD_FORMAT_VERSION,
+                    None,
+                    reload,
+                ));
+                let declared = &only(&manifest)
+                    .spec
+                    .as_ref()
+                    .expect("the spec is carried")
+                    .registration
+                    .reload;
+                let expected = if name == "restart" {
+                    ReloadSpec::Restart
+                } else {
+                    ReloadSpec::None
+                };
+                assert_eq!(declared, &expected);
+            }
+
+            // The content-bearing reloads stay readable at every version.
+            for version in MIN_MANIFEST_FORMAT_VERSION..=MAX_MANIFEST_FORMAT_VERSION {
+                accepted_by_both_doors(&reload_manifest_json(
+                    version,
+                    None,
+                    r#"{"sighup":{"process_path":"/opt/c"}}"#,
+                ));
+                accepted_by_both_doors(&reload_manifest_json(
+                    version,
+                    None,
+                    r#"{"docker-sighup":{"container":"c"}}"#,
+                ));
+            }
+        }
+
+        #[test]
+        fn the_producer_refuses_restart_and_none_at_the_format_it_stamps() {
+            for (reload, name) in [(ReloadSpec::Restart, "restart"), (ReloadSpec::None, "none")] {
+                let mut spec = module_spec();
+                spec.registration.reload = reload;
+                let mut declaring = artifact(
+                    "bin/native",
+                    ArtifactKind::NativeBinary,
+                    &[Disposition::Install],
+                );
+                declaring.spec = Some(spec);
+                let error =
+                    manifest_of(None, vec![declaring]).expect_err("format 9 cannot carry it");
+                assert!(
+                    matches!(
+                        error,
+                        ManifestError::ReloadBeforeFormat {
+                            reload: got,
+                            format_version: MANIFEST_FORMAT_VERSION,
+                            ..
+                        } if got == name
+                    ),
+                    "{name}: got {error:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn restart_is_refused_on_a_macos_artifact_and_accepted_on_a_linux_one() {
+            let error = refused_by_both_doors(&reload_manifest_json(
+                CONTENT_FREE_RELOAD_FORMAT_VERSION,
+                Some("macos"),
+                r#""restart""#,
+            ));
+            assert!(
+                matches!(
+                    error,
+                    ManifestError::InvalidSpec {
+                        ref archive_path,
+                        source: ModuleSpecError::RestartOnMacos,
+                    } if archive_path == "bin/c"
+                ),
+                "got {error:?}"
+            );
+            for os in [None, Some("linux")] {
+                accepted_by_both_doors(&reload_manifest_json(
+                    CONTENT_FREE_RELOAD_FORMAT_VERSION,
+                    os,
+                    r#""restart""#,
+                ));
+            }
+        }
+
+        #[test]
+        fn none_is_accepted_on_both_operating_systems() {
+            for os in [None, Some("linux"), Some("macos")] {
+                accepted_by_both_doors(&reload_manifest_json(
+                    CONTENT_FREE_RELOAD_FORMAT_VERSION,
+                    os,
+                    r#""none""#,
+                ));
+            }
+        }
+
+        #[test]
+        fn a_macos_artifact_keeps_the_content_bearing_reloads() {
+            // Until the launchd template lands, a macos artifact is held to
+            // today's per-kind rules and nothing more.
+            accepted_by_both_doors(&reload_manifest_json(
+                TARGET_OS_FORMAT_VERSION,
+                Some("macos"),
+                r#"{"sighup":{"process_path":"/opt/c"}}"#,
+            ));
+        }
+
+        #[test]
+        fn a_content_bearing_form_of_restart_or_none_is_refused() {
+            for reload in [
+                r#"{"restart":{}}"#,
+                r#"{"restart":"now"}"#,
+                r#"{"restart":{"process_path":"/opt/c"}}"#,
+                r#"{"none":{}}"#,
+                r#"{"none":[]}"#,
+                r#"{"none":{"container":"c"}}"#,
+                r#""Restart""#,
+            ] {
+                let json = reload_manifest_json(CONTENT_FREE_RELOAD_FORMAT_VERSION, None, reload);
+                assert!(
+                    PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION)
+                        .is_err(),
+                    "reload {reload} must not parse"
+                );
+                assert!(
+                    serde_json::from_str::<PayloadManifest>(&json).is_err(),
+                    "reload {reload} must not decode"
+                );
+            }
+        }
+
+        #[test]
+        fn no_manifest_can_name_the_siro_account() {
+            for run_as in [r#""siro""#, r#""clumit-siro""#, r#""Siro""#] {
+                let unit = unit_json(VALID_EXEC_START).replace(
+                    r#""restart_sec":5,"#,
+                    &format!(r#""restart_sec":5,"run_as":{run_as},"#),
+                );
+                for version in MIN_MANIFEST_FORMAT_VERSION..=MAX_MANIFEST_FORMAT_VERSION {
+                    let json = super::manifest_json_with_unit(version, &unit);
+                    assert!(
+                        PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION)
+                            .is_err(),
+                        "run_as {run_as} at version {version} must not parse"
+                    );
+                    assert!(
+                        serde_json::from_str::<PayloadManifest>(&json).is_err(),
+                        "run_as {run_as} at version {version} must not decode"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn selection_returns_exactly_the_artifacts_matching_both_halves() {
+            let json = format!(
+                r#"{{"format_version":{TARGET_OS_FORMAT_VERSION},"archive_members":[],"artifacts":[{}]}}"#,
+                [
+                    ("bin/linux-x86", "linux", "x86_64"),
+                    ("bin/linux-arm", "linux", "aarch64"),
+                    ("bin/mac-arm", "macos", "aarch64"),
+                    ("bin/mac-x86", "macos", "x86_64"),
+                ]
+                .map(|(path, os, arch)| {
+                    entry_json(path, Some(GIT_COMMIT)).replace(
+                        r#""target_arch":"x86_64","#,
+                        &format!(r#""target_arch":"{arch}","target_os":"{os}","#),
+                    )
+                })
+                .join(",")
+            );
+            let manifest = accepted_by_both_doors(&json);
+            let selected = |os, arch| -> Vec<&str> {
+                manifest
+                    .artifacts_for(TargetPlatform { os, arch })
+                    .map(|artifact| artifact.archive_path.as_str())
+                    .collect()
+            };
+            assert_eq!(
+                selected(TargetOs::Macos, TargetArch::Aarch64),
+                ["bin/mac-arm"]
+            );
+            assert_eq!(
+                selected(TargetOs::Linux, TargetArch::X86_64),
+                ["bin/linux-x86"]
+            );
+            assert_eq!(
+                selected(TargetOs::Linux, TargetArch::Aarch64),
+                ["bin/linux-arm"]
+            );
+            assert_eq!(
+                selected(TargetOs::Macos, TargetArch::X86_64),
+                ["bin/mac-x86"]
+            );
+
+            let mac_arm = built_for("a", TargetOs::Macos, TargetArch::Aarch64);
+            let mac_arm_target = TargetPlatform {
+                os: TargetOs::Macos,
+                arch: TargetArch::Aarch64,
+            };
+            assert!(mac_arm_target.matches(&mac_arm));
+            assert!(!TargetPlatform::linux(TargetArch::Aarch64).matches(&mac_arm));
+            assert_eq!(mac_arm.target_platform().to_string(), "macos/aarch64");
         }
     }
 }

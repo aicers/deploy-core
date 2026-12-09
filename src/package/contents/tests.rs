@@ -6,7 +6,7 @@ use std::rc::Rc;
 use tempfile::TempDir;
 
 use super::*;
-use crate::manifest::TargetArch;
+use crate::manifest::{TargetArch, TargetOs, TargetPlatform};
 use crate::package::source::seam::{self, Observed, Op, Seam};
 use crate::payload::PayloadError;
 use crate::verify::{SignatureAlgorithm, VerifyError, verify_package};
@@ -14,9 +14,9 @@ use crate::verify::{SignatureAlgorithm, VerifyError, verify_package};
 pub(crate) mod fixture;
 
 use fixture::{
-    Art, COMMIT, COMPONENT, Entry, NAMESPACE, Signer, VERSION, archive, legacy_manifest_bytes,
-    manifest_bytes, mixed, package, plain_request, request, tar, tar_unfinished,
-    undeclared_manifest_bytes, zstd, zstd_window,
+    Art, COMMIT, COMPONENT, Entry, NAMESPACE, Signer, VERSION, archive, format_ten_package,
+    legacy_manifest_bytes, manifest_bytes, mixed, package, plain_request, request, tar,
+    tar_unfinished, undeclared_manifest_bytes, zstd, zstd_window,
 };
 
 /// A private staging parent: a fresh 0700 directory, named canonically so no
@@ -453,6 +453,162 @@ fn the_image_passes_outrank_the_requested_architecture() {
     .expect("the aarch64 package verifies for aarch64");
 }
 
+/// Verifies `bytes` through the operating-system-aware entry point for
+/// `target`, in a fresh staging parent.
+fn verify_for(
+    bytes: &[u8],
+    trust: &TrustSet,
+    target: TargetPlatform,
+) -> Result<VerifiedContents, ContentError> {
+    let dir = staging();
+    let result = verify_contents_for_target(
+        Cursor::new(bytes),
+        trust,
+        &plain_request(),
+        target,
+        &ContentLimits::default(),
+        dir.path(),
+    );
+    if result.is_err() {
+        assert_empty(dir.path());
+    }
+    result
+}
+
+/// Asserts `error` is the target mismatch naming `archive_path`, `expected`
+/// and `actual`, and that its message names both.
+#[track_caller]
+fn assert_target_mismatch(
+    error: &ContentError,
+    archive_path: &str,
+    expected: TargetPlatform,
+    actual: TargetPlatform,
+) {
+    assert!(
+        matches!(
+            error,
+            ContentError::TargetMismatch {
+                archive_path: refused,
+                expected: wanted,
+                actual: found,
+            } if refused == archive_path && *wanted == expected && *found == actual
+        ),
+        "got {error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains(&expected.to_string()), "got {message}");
+    assert!(message.contains(&actual.to_string()), "got {message}");
+}
+
+const fn target(os: TargetOs, arch: TargetArch) -> TargetPlatform {
+    TargetPlatform { os, arch }
+}
+
+#[test]
+fn the_os_aware_entry_accepts_only_artifacts_built_for_both_halves() {
+    let signer = Signer::new();
+    let mac_arm = target(TargetOs::Macos, TargetArch::Aarch64);
+    let arts = vec![
+        Art::native("bin/flared", b"flared")
+            .on(TargetArch::Aarch64)
+            .on_os(TargetOs::Macos),
+    ];
+    let bytes = format_ten_package(&signer, &arts);
+    let contents = verify_for(&bytes, &signer.trust(), mac_arm).expect("macos aarch64 verifies");
+    assert_eq!(
+        contents
+            .manifest()
+            .artifacts_for(mac_arm)
+            .map(|artifact| artifact.archive_path.as_str())
+            .collect::<Vec<_>>(),
+        ["bin/flared"]
+    );
+
+    // Another operating system on the same architecture.
+    let linux_arm = target(TargetOs::Linux, TargetArch::Aarch64);
+    let error = verify_for(&bytes, &signer.trust(), linux_arm).expect_err("linux is refused");
+    assert_target_mismatch(&error, "bin/flared", linux_arm, mac_arm);
+
+    // Another architecture on the same operating system.
+    let mac_x86 = target(TargetOs::Macos, TargetArch::X86_64);
+    let error = verify_for(&bytes, &signer.trust(), mac_x86).expect_err("x86_64 is refused");
+    assert_target_mismatch(&error, "bin/flared", mac_x86, mac_arm);
+}
+
+#[test]
+fn the_os_aware_entry_refuses_a_package_with_any_other_artifact() {
+    let signer = Signer::new();
+    let linux_x86 = target(TargetOs::Linux, TargetArch::X86_64);
+    let mac_x86 = target(TargetOs::Macos, TargetArch::X86_64);
+    let arts = vec![
+        Art::native("bin/tool", b"tool"),
+        Art::native("bin/flared", b"flared").on_os(TargetOs::Macos),
+    ];
+    let bytes = format_ten_package(&signer, &arts);
+    let error = verify_for(&bytes, &signer.trust(), linux_x86).expect_err("mixed is refused");
+    assert_target_mismatch(&error, "bin/flared", linux_x86, mac_x86);
+    let error = verify_for(&bytes, &signer.trust(), mac_x86).expect_err("mixed is refused");
+    assert_target_mismatch(&error, "bin/tool", mac_x86, linux_x86);
+
+    // A Linux package at today's format verifies for Linux, and an
+    // architecture mismatch is reported with both halves here too.
+    let arts = vec![Art::native("bin/tool", b"tool")];
+    let bytes = package(&signer, &arts);
+    verify_for(&bytes, &signer.trust(), linux_x86).expect("linux x86_64 verifies");
+    let linux_arm = target(TargetOs::Linux, TargetArch::Aarch64);
+    let error = verify_for(&bytes, &signer.trust(), linux_arm).expect_err("aarch64 is refused");
+    assert_target_mismatch(&error, "bin/tool", linux_arm, linux_x86);
+}
+
+#[test]
+fn the_architecture_only_entry_means_linux() {
+    let signer = Signer::new();
+    let arts = vec![Art::native("bin/flared", b"flared").on_os(TargetOs::Macos)];
+    let bytes = format_ten_package(&signer, &arts);
+    let error = verify_on(
+        &bytes,
+        &signer.trust(),
+        &plain_request(),
+        TargetArch::X86_64,
+    )
+    .expect_err("a macos artifact is refused");
+    assert_target_mismatch(
+        &error,
+        "bin/flared",
+        target(TargetOs::Linux, TargetArch::X86_64),
+        target(TargetOs::Macos, TargetArch::X86_64),
+    );
+
+    // A Linux artifact at format 10 is what it always was there.
+    let arts = vec![Art::native("bin/tool", b"tool")];
+    let bytes = format_ten_package(&signer, &arts);
+    verify_on(
+        &bytes,
+        &signer.trust(),
+        &plain_request(),
+        TargetArch::X86_64,
+    )
+    .expect("a format-10 linux package verifies");
+    let error = verify_on(
+        &bytes,
+        &signer.trust(),
+        &plain_request(),
+        TargetArch::Aarch64,
+    )
+    .expect_err("another architecture is refused");
+    assert!(
+        matches!(
+            &error,
+            ContentError::ArchitectureMismatch {
+                archive_path,
+                expected: TargetArch::Aarch64,
+                actual: TargetArch::X86_64,
+            } if archive_path == "bin/tool"
+        ),
+        "got {error:?}"
+    );
+}
+
 #[test]
 fn the_architecture_outranks_legacy_refusal_which_outranks_extraction() {
     let signer = Signer::new();
@@ -612,7 +768,7 @@ fn an_unversioned_legacy_image_is_refused_by_the_content_core() {
     let error = check_contents(
         &manifest,
         &block,
-        TargetArch::X86_64,
+        TargetArch::X86_64.into(),
         &ContentLimits::default(),
         &scope,
     )
@@ -1262,7 +1418,7 @@ fn an_empty_archive_walks_under_a_zero_total_and_no_members() {
     let checked = check_contents(
         &fixture::manifest(&[]),
         &block,
-        TargetArch::X86_64,
+        TargetArch::X86_64.into(),
         &zero,
         &scope,
     )
@@ -1436,7 +1592,7 @@ fn verify_retained_charges_the_scope_it_is_given() {
             package,
             &signer.trust(),
             &request(),
-            TargetArch::X86_64,
+            TargetArch::X86_64.into(),
             &ContentLimits::default(),
         );
         if fits {

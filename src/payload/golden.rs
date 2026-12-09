@@ -33,7 +33,9 @@ use crate::image::{
     ProductBuildProvenance, ReferenceLifecycle,
 };
 use crate::manifest::PayloadManifest;
-use crate::manifest::{ArchiveMember, ArtifactKind, Disposition, PayloadArtifact, TargetArch};
+use crate::manifest::{
+    ArchiveMember, ArtifactKind, Disposition, PayloadArtifact, TargetArch, TargetOs,
+};
 use crate::trust_fixture::{keypair, ml_dsa_keypair, ml_dsa_sign};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -93,6 +95,7 @@ where
             version: input.version.clone(),
             commit: Some(input.commit.clone()),
             target_arch: input.target_arch,
+            target_os: TargetOs::Linux,
             kind: input.kind,
             dispositions: input.dispositions.clone(),
             archive_path: input.archive_path.clone(),

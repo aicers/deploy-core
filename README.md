@@ -6,7 +6,9 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
 
 - **transport** / **exec** / **executor** — the SSH-and-local execution vocabulary
   and the elevated command runner.
-- **layout** — the on-host directory layout derived from a single namespace.
+- **layout** — the on-host directory layout derived from a single namespace
+  and the target operating system: `/etc`, `/var/lib` and `/var/log` on Linux,
+  their literal `/private` paths on macOS, and `/opt` on both.
 - **manifest** / **payload** — the artifact manifest and the container format it
   rides in: a self-extracting payload appended to a base executable, and the very
   same container with no base as a `.pkg` module package, read by one reader.
@@ -24,8 +26,10 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
   whether a package-declared string is representable in a unit file at all and
   turns a host-resolved value into directive text.
 - **render** — the generic, catalogue-free renderer that turns a declared spec
-  plus a host-resolved render context into unit text and a unit file name, and
-  the placement check that says whether the artifact belongs on this host.
+  plus a host-resolved render context into unit text and a unit file name, the
+  root-run `.path` and `.service` pair that restarts a unit after its
+  certificate, key or CA bundle changes, and the placement check that says
+  whether the artifact belongs on this host.
 - **verify** — the one package verifier the control plane and the root daemon
   both reach a verdict through: the two signatures over the raw manifest
   bytes, Ed25519 and pure ML-DSA-87, both required and each under a trust
@@ -34,7 +38,8 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
   under, and the error taxonomy downstream repositories match on.
 - **package** — full-content verification: `verify_contents` copies a signed
   package once into private retained storage, authenticates that copy with
-  exactly the verdicts **verify** gives, requires one requested architecture,
+  exactly the verdicts **verify** gives, requires one requested architecture
+  on Linux (`verify_contents_for_target` takes an operating system as well),
   refuses legacy undeclared images, checks every outer member and then every
   image archive against its signed declaration, and only then returns
   `VerifiedContents` — the authenticated manifest, every artifact's bytes, the

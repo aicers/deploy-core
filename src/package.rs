@@ -186,7 +186,7 @@ mod upload;
 pub use binding::{BindingField, PreparationBinding, RecordFault};
 pub use contents::{
     ContentError, IoOperation, UploadRefusal, VerifiedArtifact, VerifiedContents, VerifiedImage,
-    VerifiedImageSet, VerifiedImages, verify_contents,
+    VerifiedImageSet, VerifiedImages, verify_contents, verify_contents_for_target,
 };
 pub use finalize::{FinalizedPackage, finalize_package, prepare_sign_finalize};
 pub use prepare::{

@@ -13,7 +13,9 @@ use crate::content::Budget;
 use crate::image::{
     ImageArchiveFault, ImageDeclaration, ValidatedImageArchive, validate_image_archive,
 };
-use crate::manifest::{ArtifactKind, PayloadArtifact, PayloadManifest, TargetArch};
+use crate::manifest::{
+    ArtifactKind, PayloadArtifact, PayloadManifest, TargetArch, TargetOs, TargetPlatform,
+};
 use crate::payload::{
     ContainerBounds, MemberSink, OuterLimits, PayloadError, SinkFault, WalkError, to_hex,
     walk_outer,
@@ -44,6 +46,11 @@ pub(super) mod tests;
 /// declaration, in manifest order. `limits` bounds every step; see the
 /// [module documentation](super) for the order and the threat boundary.
 ///
+/// Every artifact is held to Linux as well as to `target_arch`: this entry
+/// point means Linux, so an artifact built for macOS is refused at the point
+/// an architecture mismatch is. A caller verifying for another operating
+/// system calls [`verify_contents_for_target`].
+///
 /// The call is synchronous and blocking. The returned value owns its
 /// snapshots and borrows nothing from any argument.
 ///
@@ -66,7 +73,9 @@ pub(super) mod tests;
 /// - [`ContentError::Verify`] carrying exactly the verdict
 ///   [`verify_package`](crate::verify::verify_package) gives the same bytes.
 /// - [`ContentError::ArchitectureMismatch`] for the first artifact, in
-///   manifest order, not built for `target_arch`.
+///   manifest order, not built for `target_arch`, or
+///   [`ContentError::TargetMismatch`] when that artifact is built for another
+///   operating system than Linux.
 /// - [`ContentError::Verify`] carrying
 ///   [`ImageVerifyError::LegacyImageEvidence`] for the first container image
 ///   without a declaration, which only an admitted legacy manifest can carry.
@@ -86,10 +95,62 @@ pub(super) mod tests;
 ///   retained storage fails — a full filesystem included, which is never
 ///   reported as the budget.
 pub fn verify_contents<R: Read + Seek>(
-    mut source: R,
+    source: R,
     trust: &TrustSet,
     request: &VerifyRequest,
     target_arch: TargetArch,
+    limits: &ContentLimits,
+    staging_parent: &Path,
+) -> Result<VerifiedContents, ContentError> {
+    verify_contents_against(
+        source,
+        trust,
+        request,
+        RequestedTarget::LinuxArch(target_arch),
+        limits,
+        staging_parent,
+    )
+}
+
+/// Verifies the package in `source` in full for a host `target` of operating
+/// system plus architecture, and returns immutable evidence of what it holds.
+///
+/// Exactly [`verify_contents`], except that every artifact is required to be
+/// built for both `target.os` and `target.arch`. The first artifact, in
+/// manifest order, that is not is [`ContentError::TargetMismatch`], naming the
+/// expected and the actual operating system and architecture; an artifact
+/// differing in architecture alone is reported that way too, never as
+/// [`ContentError::ArchitectureMismatch`].
+///
+/// # Errors
+///
+/// As [`verify_contents`], in the same order, with
+/// [`ContentError::TargetMismatch`] in place of
+/// [`ContentError::ArchitectureMismatch`].
+pub fn verify_contents_for_target<R: Read + Seek>(
+    source: R,
+    trust: &TrustSet,
+    request: &VerifyRequest,
+    target: TargetPlatform,
+    limits: &ContentLimits,
+    staging_parent: &Path,
+) -> Result<VerifiedContents, ContentError> {
+    verify_contents_against(
+        source,
+        trust,
+        request,
+        RequestedTarget::Platform(target),
+        limits,
+        staging_parent,
+    )
+}
+
+/// The body [`verify_contents`] and [`verify_contents_for_target`] share.
+fn verify_contents_against<R: Read + Seek>(
+    mut source: R,
+    trust: &TrustSet,
+    request: &VerifyRequest,
+    target: RequestedTarget,
     limits: &ContentLimits,
     staging_parent: &Path,
 ) -> Result<VerifiedContents, ContentError> {
@@ -101,7 +162,58 @@ pub fn verify_contents<R: Read + Seek>(
     let package = snapshot_source(&scope, &mut source, limits)?;
     drop(source);
 
-    verify_retained(scope, package, trust, request, target_arch, limits)
+    verify_retained(scope, package, trust, request, target, limits)
+}
+
+/// The target the content check holds every artifact to, and how a mismatch
+/// is reported.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RequestedTarget {
+    /// An architecture-only entry point, which means Linux. An artifact
+    /// differing from it in architecture alone is
+    /// [`ContentError::ArchitectureMismatch`], as it was before artifacts
+    /// named an operating system; one built for another operating system is
+    /// [`ContentError::TargetMismatch`].
+    LinuxArch(TargetArch),
+    /// An operating-system-aware entry point. Every mismatch is
+    /// [`ContentError::TargetMismatch`].
+    Platform(TargetPlatform),
+}
+
+impl From<TargetArch> for RequestedTarget {
+    fn from(arch: TargetArch) -> Self {
+        Self::LinuxArch(arch)
+    }
+}
+
+impl RequestedTarget {
+    /// Returns the operating system and architecture every artifact must be
+    /// built for.
+    fn platform(self) -> TargetPlatform {
+        match self {
+            Self::LinuxArch(arch) => TargetPlatform::linux(arch),
+            Self::Platform(target) => target,
+        }
+    }
+
+    /// Returns the refusal for `artifact`, which is not built for
+    /// [`Self::platform`].
+    fn mismatch(self, artifact: &PayloadArtifact) -> ContentError {
+        match self {
+            Self::LinuxArch(arch) if artifact.target_os == TargetOs::Linux => {
+                ContentError::ArchitectureMismatch {
+                    archive_path: artifact.archive_path.clone(),
+                    expected: arch,
+                    actual: artifact.target_arch,
+                }
+            }
+            Self::LinuxArch(_) | Self::Platform(_) => ContentError::TargetMismatch {
+                archive_path: artifact.archive_path.clone(),
+                expected: self.platform(),
+                actual: artifact.target_platform(),
+            },
+        }
+    }
 }
 
 /// Opens the operation's private directory in `staging_parent`, under the
@@ -183,7 +295,7 @@ pub(crate) fn verify_retained(
     package: RetainedBytes,
     trust: &TrustSet,
     request: &VerifyRequest,
-    target_arch: TargetArch,
+    target: RequestedTarget,
     limits: &ContentLimits,
 ) -> Result<VerifiedContents, ContentError> {
     let verified = verify_package_bounded(
@@ -193,7 +305,7 @@ pub(crate) fn verify_retained(
         container_bounds(limits),
     )
     .map_err(ContentError::from_bounded)?;
-    verify_authenticated(scope, package, verified, target_arch, limits)
+    verify_authenticated(scope, package, verified, target, limits)
 }
 
 /// The block bounds bounded authentication holds a footer to.
@@ -206,7 +318,7 @@ pub(super) fn container_bounds(limits: &ContentLimits) -> ContainerBounds {
 
 /// Everything [`verify_contents`] does after the statement checks, over
 /// `package` and the manifest its caller authenticated and checked: the
-/// archive-block snapshot, then [`check_contents`] against `target_arch`.
+/// archive-block snapshot, then [`check_contents`] against `target`.
 ///
 /// The one post-authentication body, shared by [`verify_retained`] and the
 /// upload verifier. `verified.manifest` must have passed
@@ -222,7 +334,7 @@ pub(super) fn verify_authenticated(
     scope: RetentionScope,
     package: RetainedBytes,
     verified: BoundedVerified,
-    target_arch: TargetArch,
+    target: RequestedTarget,
     limits: &ContentLimits,
 ) -> Result<VerifiedContents, ContentError> {
     let BoundedVerified {
@@ -258,7 +370,7 @@ pub(super) fn verify_authenticated(
         archive
     };
 
-    let checked = check_contents(&manifest, &archive, target_arch, limits, &scope)?;
+    let checked = check_contents(&manifest, &archive, target, limits, &scope)?;
     drop(archive);
     Ok(VerifiedContents::new(scope, package, manifest, checked))
 }
@@ -279,7 +391,7 @@ pub(super) fn verify_authenticated(
 pub(crate) fn check_contents(
     manifest: &PayloadManifest,
     archive: &RetainedBytes,
-    target_arch: TargetArch,
+    target: RequestedTarget,
     limits: &ContentLimits,
     scope: &RetentionScope,
 ) -> Result<CheckedContents, ContentError> {
@@ -291,17 +403,15 @@ pub(crate) fn check_contents(
         });
     }
 
-    // 3. The requested architecture, never inferred from the host.
+    // 3. The requested operating system and architecture, never inferred
+    //    from the host.
+    let platform = target.platform();
     if let Some(artifact) = manifest
         .artifacts()
         .iter()
-        .find(|artifact| artifact.target_arch != target_arch)
+        .find(|artifact| !platform.matches(artifact))
     {
-        return Err(ContentError::ArchitectureMismatch {
-            archive_path: artifact.archive_path.clone(),
-            expected: target_arch,
-            actual: artifact.target_arch,
-        });
+        return Err(target.mismatch(artifact));
     }
 
     // 4. A container image with no declaration can only come from an admitted
@@ -588,7 +698,8 @@ pub enum ContentError {
     #[error(transparent)]
     Verify(VerifyError),
 
-    /// An artifact is built for another architecture than the one requested.
+    /// An artifact is built for another architecture than the one requested,
+    /// by an architecture-only entry point that found it built for Linux.
     #[error(
         "artifact `{archive_path}` is built for {}, not the requested {}",
         arch_label(*.actual),
@@ -601,6 +712,22 @@ pub enum ContentError {
         expected: TargetArch,
         /// The artifact's architecture.
         actual: TargetArch,
+    },
+
+    /// An artifact is built for another operating system, or another
+    /// architecture, than the target requested.
+    ///
+    /// Every mismatch [`verify_contents_for_target`] finds, and an artifact
+    /// [`verify_contents`] finds built for another operating system than
+    /// Linux.
+    #[error("artifact `{archive_path}` is built for {actual}, not the requested {expected}")]
+    TargetMismatch {
+        /// `archive_path` of the first such artifact in manifest order.
+        archive_path: String,
+        /// The requested operating system and architecture.
+        expected: TargetPlatform,
+        /// The artifact's operating system and architecture.
+        actual: TargetPlatform,
     },
 
     /// A configured resource limit was reached.
@@ -692,10 +819,7 @@ fn describe_path(path: Option<&Path>) -> String {
 }
 
 fn arch_label(arch: TargetArch) -> &'static str {
-    match arch {
-        TargetArch::X86_64 => "x86_64",
-        TargetArch::Aarch64 => "aarch64",
-    }
+    arch.as_str()
 }
 
 /// The boundary at which a [`ContentError::Io`] failure happened.

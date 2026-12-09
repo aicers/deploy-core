@@ -178,7 +178,7 @@ pub fn finalize_package(
     let container = seam::after_assembly(&scope, container)?;
 
     // 6. The full pipeline, which takes ownership of the scope.
-    let contents = verify_retained(scope, container, trust, request, target_arch, limits)
+    let contents = verify_retained(scope, container, trust, request, target_arch.into(), limits)
         .map_err(|error| configured_disk(PackageWriteError::Content(error), configured))?;
 
     Ok(FinalizedPackage {

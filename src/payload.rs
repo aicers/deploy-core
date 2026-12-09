@@ -107,7 +107,7 @@ use crate::durability::sync_dir;
 use crate::image::ImageDeclaration;
 use crate::manifest::{
     ArchiveMember, ArtifactKind, Disposition, ManifestError, PayloadArtifact, PayloadManifest,
-    TargetArch, is_safe_archive_path,
+    TargetArch, TargetOs, is_safe_archive_path,
 };
 use crate::module_spec::ModuleSpec;
 use crate::package::{LimitResource, RetainedIoFault};
@@ -1558,6 +1558,9 @@ pub(crate) fn derive_manifest(
             version: input.version.clone(),
             commit: Some(input.commit.clone()),
             target_arch: input.target_arch,
+            // Writers stamp a format that cannot name another operating
+            // system, so the producer writes Linux artifacts only.
+            target_os: TargetOs::Linux,
             kind: input.kind,
             dispositions: input.dispositions.clone(),
             archive_path: input.archive_path.clone(),
@@ -3202,7 +3205,7 @@ mod tests {
     use crate::manifest::{
         ArchiveMember, ArtifactKind, Disposition, MANIFEST_FORMAT_VERSION,
         MAX_MANIFEST_FORMAT_VERSION, MIN_MANIFEST_FORMAT_VERSION, ManifestError, PayloadArtifact,
-        TargetArch,
+        TargetArch, TargetOs,
     };
     use crate::module_spec::{
         Arg, ModuleSpec, PlacementClass, RegistrationTemplate, ReloadSpec, RenderVar,
@@ -3750,6 +3753,7 @@ mod tests {
             version: "1.0.0".to_string(),
             commit: Some(COMMIT.to_string()),
             target_arch: TargetArch::X86_64,
+            target_os: TargetOs::Linux,
             kind: ArtifactKind::NativeBinary,
             dispositions: dispositions(&[Disposition::Install]),
             archive_path: archive_path.to_string(),

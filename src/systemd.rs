@@ -90,6 +90,18 @@ pub fn render(value: UnitValue<'_>) -> String {
     }
 }
 
+/// Renders one resolved path as the whole value of a path-taking directive,
+/// such as a `.path` unit's `PathChanged=`, without its directive name.
+///
+/// systemd takes that value as it stands — no quoting and no unquoting — and
+/// expands specifiers in it but not variables, so the path is emitted
+/// unquoted with `%` doubled and `$` left alone, exactly as a
+/// [`UnitValue::Description`] line is. A path is held to [`is_representable`]
+/// before it reaches here.
+pub(crate) fn render_path(raw: &str) -> String {
+    double(raw, false)
+}
+
 /// Doubles `%` to `%%`, and `$` to `$$` when `dollars` is set.
 fn double(value: &str, dollars: bool) -> String {
     let percent_doubled = value.replace('%', "%%");
@@ -121,7 +133,16 @@ fn quote(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{UnitValue, is_representable, render};
+    use super::{UnitValue, is_representable, render, render_path};
+
+    #[test]
+    fn a_path_value_is_unquoted_with_only_percent_doubled() {
+        assert_eq!(
+            render_path("/var/lib/clumit-security/agent/siro/cert.pem"),
+            "/var/lib/clumit-security/agent/siro/cert.pem"
+        );
+        assert_eq!(render_path("/a b/50%/$x"), "/a b/50%%/$x");
+    }
 
     #[test]
     fn the_rejection_half_refuses_the_unrepresentable_classes() {
