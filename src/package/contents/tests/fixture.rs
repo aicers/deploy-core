@@ -21,6 +21,10 @@ use crate::manifest::{
     ArchiveMember, ArtifactKind, Disposition, PayloadArtifact, PayloadManifest, TargetArch,
     TargetOs,
 };
+use crate::module_spec::{
+    Arg, KeepAlive, LaunchdTemplate, ModuleSpec, PlacementClass, RegistrationTemplate, ReloadSpec,
+    RenderVar,
+};
 use crate::payload::{FORMAT_VERSION, MAGIC, Signed, sha256_hex};
 use crate::trust_fixture::{
     keypair, ml_dsa_companion_of, ml_dsa_public_key_of, public_key_of, signed_by,
@@ -168,6 +172,9 @@ pub(crate) struct Art {
     pub(crate) os: TargetOs,
     pub(crate) bytes: Vec<u8>,
     pub(crate) image: Option<ImageDeclaration>,
+    /// A spec only [`format_ten_manifest_bytes`] writes: the current-format
+    /// manifest [`manifest`] builds leaves it out.
+    pub(crate) spec: Option<ModuleSpec>,
     pub(crate) component: String,
     pub(crate) version: String,
     pub(crate) commit: String,
@@ -182,6 +189,7 @@ impl Art {
             os: TargetOs::Linux,
             bytes,
             image: None,
+            spec: None,
             component: COMPONENT.to_string(),
             version: VERSION.to_string(),
             commit: COMMIT.to_string(),
@@ -246,6 +254,19 @@ impl Art {
         self
     }
 
+    /// This artifact declaring `spec`, which only
+    /// [`format_ten_manifest_bytes`] writes.
+    pub(crate) fn with_spec(mut self, spec: ModuleSpec) -> Art {
+        self.spec = Some(spec);
+        self
+    }
+
+    /// This artifact renamed to component `component`.
+    pub(crate) fn of(mut self, component: &str) -> Art {
+        self.component = component.to_string();
+        self
+    }
+
     pub(crate) fn artifact(&self) -> PayloadArtifact {
         PayloadArtifact {
             component: self.component.clone(),
@@ -280,9 +301,35 @@ pub(crate) fn manifest_bytes(arts: &[Art]) -> Vec<u8> {
     serde_json::to_vec(&manifest(arts)).expect("a manifest serializes")
 }
 
+/// A spec a macOS native binary of `component` may declare: a launchd
+/// template, no systemd unit, a registration whose reload is `none`, and no
+/// certificate group.
+pub(crate) fn launchd_spec(component: &str) -> ModuleSpec {
+    ModuleSpec {
+        unit: None,
+        launchd: Some(LaunchdTemplate {
+            program_arguments: vec![Arg::Var(RenderVar::ArtifactPath)],
+            working_directory: Some(Arg::Var(RenderVar::DataDir)),
+            environment: vec![("NAME".into(), Arg::Literal("value".into()))],
+            keep_alive: KeepAlive::Always,
+            throttle_interval: 10,
+            exit_timeout: 30,
+            run_as: None,
+        }),
+        registration: RegistrationTemplate {
+            package_id: component.to_string(),
+            service_name: component.to_string(),
+            reload: ReloadSpec::None,
+            cert_group_gid: None,
+        },
+        placement: PlacementClass::ModuleHosts,
+    }
+}
+
 /// `arts`' manifest as JSON at `format_version` 10, each artifact naming the
-/// operating system its [`Art`] is built for: the producer still stamps 9,
-/// which cannot name macOS, so the document is rewritten rather than built.
+/// operating system its [`Art`] is built for and carrying its spec: the
+/// producer still stamps 9, which can name neither macOS nor a launchd
+/// template, so the document is rewritten rather than built.
 pub(crate) fn format_ten_manifest_bytes(arts: &[Art]) -> Vec<u8> {
     let linux: Vec<Art> = arts
         .iter()
@@ -297,6 +344,9 @@ pub(crate) fn format_ten_manifest_bytes(arts: &[Art]) -> Vec<u8> {
     for (artifact, art) in artifacts.iter_mut().zip(arts) {
         if art.os != TargetOs::Linux {
             artifact["target_os"] = Value::from(art.os.as_str());
+        }
+        if let Some(spec) = &art.spec {
+            artifact["spec"] = serde_json::to_value(spec).expect("a spec serializes");
         }
     }
     serde_json::to_vec(&value).expect("json serializes")

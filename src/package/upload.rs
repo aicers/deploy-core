@@ -5,12 +5,12 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::contents::{
-    ContentError, IoOperation, UploadRefusal, VerifiedContents, container_bounds, open_scope,
-    snapshot_source, verify_authenticated,
+    ContentError, IoOperation, RequestedTarget, UploadRefusal, VerifiedContents, container_bounds,
+    open_scope, snapshot_source, verify_authenticated,
 };
 use super::source::{RetainedSource, SourceRole};
 use super::{ContentLimits, LimitResource};
-use crate::manifest::{PayloadManifest, TargetArch};
+use crate::manifest::{PayloadManifest, TargetArch, TargetOs};
 use crate::verify::{
     Authenticated, BoundedAuthenticated, BoundedVerified, TrustSet, UploadRequest, VerifyRequest,
     authenticate_bounded, check_statements,
@@ -53,10 +53,11 @@ pub fn upload_staging_bound(limits: &ContentLimits, package_len: u64) -> u64 {
 /// from its own authenticated manifest, and returns what was verified.
 ///
 /// An upload hop knows only the namespace it deploys under before it has read
-/// a package; the component, version, commit and architecture are statements
-/// the package makes. So this runs the [`verify_contents`](super::verify_contents)
-/// pipeline with those four taken from the manifest's **first** artifact
-/// entry, and only once both signatures over that manifest have verified:
+/// a package; the component, version, commit, operating system and
+/// architecture are statements the package makes. So this runs the
+/// [`verify_contents`](super::verify_contents) pipeline with those five taken
+/// from the manifest's **first** artifact entry, and only once both
+/// signatures over that manifest have verified:
 ///
 /// 1. `source` is sought to its end to learn its length, then snapshotted
 ///    exactly as [`verify_contents`](super::verify_contents) does, into one
@@ -66,17 +67,24 @@ pub fn upload_staging_bound(limits: &ContentLimits, package_len: u64) -> u64 {
 ///    the Ed25519 signature is verified and then the ML-DSA-87 one, and only
 ///    then do the format floor and the typed parse run — nothing in the
 ///    manifest is read for any decision before both signatures verify;
-/// 3. the build is taken from the first artifact entry and the request is the
-///    namespaced request for it under `request`'s namespace;
+/// 3. the build, operating system and architecture are taken from the first
+///    artifact entry and the request is the namespaced request for that build
+///    under `request`'s namespace;
 /// 4. the statement checks run exactly as for
 ///    [`verify_package`](crate::verify::verify_package) with that request, so
 ///    an entry of another build is
 ///    [`VerifyError::TargetMismatch`](crate::verify::VerifyError::TargetMismatch);
-/// 5. the rest of the pipeline runs against the first entry's architecture
-///    on Linux, as [`verify_contents`](super::verify_contents) does, so an
-///    entry built for another architecture is
+/// 5. the rest of the pipeline runs against the first entry's operating
+///    system and architecture. When the first entry is built for Linux it runs
+///    as [`verify_contents`](super::verify_contents) does for that
+///    architecture, so a Linux entry built for another architecture is
 ///    [`ContentError::ArchitectureMismatch`] whose `expected` is the first
-///    entry's, and an entry built for macOS is
+///    entry's, and an entry built for another operating system is
+///    [`ContentError::TargetMismatch`]. When the first entry is built for
+///    macOS it runs as
+///    [`verify_contents_for_target`](super::verify_contents_for_target) does
+///    for that entry's [`target_platform`](crate::manifest::PayloadArtifact::target_platform),
+///    so every entry built for another operating system or architecture is
 ///    [`ContentError::TargetMismatch`].
 ///
 /// Every snapshot is released and the private directory removed before this
@@ -90,8 +98,11 @@ pub fn upload_staging_bound(limits: &ContentLimits, package_len: u64) -> u64 {
 /// # Errors
 ///
 /// As [`verify_contents`](super::verify_contents) called with the package's
-/// own build and architecture and a `RetainedDisk` of
-/// [`upload_staging_bound`], in the same order, and in addition:
+/// own build and architecture when its first entry is built for Linux, or as
+/// [`verify_contents_for_target`](super::verify_contents_for_target) called
+/// with its own build and that entry's operating system and architecture
+/// otherwise, each with a `RetainedDisk` of [`upload_staging_bound`], in the
+/// same order, and in addition:
 ///
 /// - [`ContentError::Io`] with [`IoOperation::SourceSeek`] when `source`
 ///   cannot be sought to its end;
@@ -166,7 +177,8 @@ fn upload_contents<R: Read + Seek>(
     )
     .map_err(ContentError::from_bounded)?;
 
-    // 3. The build, from the first entry of the authenticated manifest.
+    // 3. The build and the target, from the first entry of the authenticated
+    //    manifest.
     let first = manifest
         .artifacts()
         .first()
@@ -174,6 +186,14 @@ fn upload_contents<R: Read + Seek>(
     let commit = first.commit.as_deref().unwrap_or_default();
     let derived = VerifyRequest::for_upload(&first.component, &first.version, commit, request)
         .ok_or(ContentError::Upload(UploadRefusal::ReservedTarget))?;
+    // A Linux package keeps the architecture-only target, and with it every
+    // verdict it got before artifacts named an operating system; any other
+    // package is held to its own platform, as `verify_contents_for_target`
+    // holds it. No wildcard arm, so a new operating system must choose here.
+    let target = match first.target_os {
+        TargetOs::Linux => RequestedTarget::LinuxArch(first.target_arch),
+        TargetOs::Macos => RequestedTarget::Platform(first.target_platform()),
+    };
     let identity = UploadIdentity {
         component: first.component.clone(),
         version: first.version.clone(),
@@ -196,7 +216,7 @@ fn upload_contents<R: Read + Seek>(
             archive_offset,
             archive_len,
         },
-        identity.target_arch.into(),
+        target,
         limits,
     )?;
     Ok((contents, identity))
@@ -296,7 +316,8 @@ impl VerifiedUpload {
     }
 
     /// Returns the architecture every artifact was verified as built for,
-    /// taken from the first.
+    /// taken from the first, on the operating system that artifact names
+    /// (readable through [`manifest`](Self::manifest)).
     #[must_use]
     pub fn target_arch(&self) -> TargetArch {
         self.target_arch
