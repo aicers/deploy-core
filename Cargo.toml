@@ -54,6 +54,8 @@ zstd = "0.14.3"
 test-support = []
 
 [dev-dependencies]
+# Parses every launchd golden output independently; production emits fixed bytes.
+plist = "1"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 time = "0.3"
 

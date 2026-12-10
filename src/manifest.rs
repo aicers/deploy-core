@@ -119,6 +119,11 @@ pub const CONTENT_FREE_RELOAD_FORMAT_VERSION: u32 = 10;
 // As for the groups gate: a reader must understand the version it gates.
 const _: () = assert!(CONTENT_FREE_RELOAD_FORMAT_VERSION <= MAX_MANIFEST_FORMAT_VERSION);
 
+/// First manifest format that can declare a launchd template.
+pub const LAUNCHD_FORMAT_VERSION: u32 = 10;
+
+const _: () = assert!(LAUNCHD_FORMAT_VERSION <= MAX_MANIFEST_FORMAT_VERSION);
+
 /// Reports whether a reader ceiling of `max` may ship beside a producer stamp
 /// of `current` under the readers-first rule stated on
 /// [`MANIFEST_FORMAT_VERSION`]: the two are equal, or the ceiling leads by
@@ -495,7 +500,7 @@ pub enum ManifestError {
     /// is not the pre-versioned baseline shape.
     #[error("manifest carries no `format_version` yet carries an `archive_members`")]
     BaselineWithArchiveMembers,
-    /// An artifact declared a [`ModuleSpec`] that violates a spec rule.
+    /// An artifact violates a [`ModuleSpec`] rule or the macOS artifact-kind rule.
     #[error("artifact `{archive_path}` declares an invalid spec")]
     InvalidSpec {
         /// `archive_path` of the offending artifact.
@@ -503,6 +508,16 @@ pub enum ManifestError {
         /// The rule that was violated.
         #[source]
         source: ModuleSpecError,
+    },
+    /// A spec declared launchd below the format that introduced it.
+    #[error(
+        "artifact `{archive_path}` carries launchd, which manifest format {format_version} cannot declare"
+    )]
+    LaunchdBeforeFormat {
+        /// The offending artifact's archive path.
+        archive_path: String,
+        /// The manifest format that was read.
+        format_version: u32,
     },
     /// The `trust_set` value was not valid base64.
     #[error("manifest `trust_set` is not valid base64: {0}")]
@@ -924,6 +939,24 @@ fn check_target_os_format(
     }
 }
 
+/// Refuses launchd below its format gate before checking the OS pairing.
+fn check_launchd_format(
+    spec: &ModuleSpec,
+    format_version: Option<u32>,
+    archive_path: &str,
+) -> Result<(), ManifestError> {
+    if let Some(format_version) = format_version
+        && format_version < LAUNCHD_FORMAT_VERSION
+        && spec.launchd.is_some()
+    {
+        return Err(ManifestError::LaunchdBeforeFormat {
+            archive_path: archive_path.to_string(),
+            format_version,
+        });
+    }
+    Ok(())
+}
+
 /// Refuses a spec declaring content its manifest's `format_version` is
 /// stamped below, right after the spec validator in `from_parts`: non-empty
 /// supplementary groups, then non-empty privilege profiles, then a
@@ -1246,9 +1279,11 @@ impl PayloadManifest {
     /// Returns [`ManifestError`] when an artifact carries no dispositions, uses
     /// an unsafe `archive_path`, shares an `archive_path` with another artifact,
     /// carries no valid `commit`, is built for an operating system the stamped
-    /// format cannot name ([`ManifestError::TargetOsBeforeFormat`]), declares
-    /// a [`ModuleSpec`] that violates a spec rule, declares supplementary
-    /// groups the stamped format cannot carry
+    /// format cannot name ([`ManifestError::TargetOsBeforeFormat`]), uses a
+    /// non-native-binary kind on macOS ([`ManifestError::InvalidSpec`]), declares
+    /// launchd below its format gate ([`ManifestError::LaunchdBeforeFormat`]),
+    /// declares a [`ModuleSpec`] that violates a spec rule, declares
+    /// supplementary groups the stamped format cannot carry
     /// ([`ManifestError::SupplementaryGroupsBeforeFormat`]), privilege
     /// profiles it cannot carry
     /// ([`ManifestError::PrivilegeProfilesBeforeFormat`]) or a reload it
@@ -1369,8 +1404,10 @@ impl PayloadManifest {
     /// profiles, [`ManifestError::TargetOsBeforeFormat`] or
     /// [`ManifestError::BaselineWithTargetOs`] when an artifact of a manifest
     /// below [`TARGET_OS_FORMAT_VERSION`], or of an unversioned one, is built
-    /// for macOS, [`ManifestError::ReloadBeforeFormat`] when a registration of
-    /// a manifest below [`CONTENT_FREE_RELOAD_FORMAT_VERSION`] declares a
+    /// for macOS, [`ManifestError::LaunchdBeforeFormat`] when a spec in a
+    /// manifest below [`LAUNCHD_FORMAT_VERSION`] declares launchd,
+    /// [`ManifestError::ReloadBeforeFormat`] when a registration in a
+    /// manifest below [`CONTENT_FREE_RELOAD_FORMAT_VERSION`] declares a
     /// `restart` or `none` reload, or any validation error
     /// [`PayloadManifest::new`] raises.
     ///
@@ -1494,12 +1531,20 @@ impl PayloadManifest {
                 _ => {}
             }
             check_target_os_format(&artifact, format_version)?;
+            if artifact.target_os == TargetOs::Macos && artifact.kind != ArtifactKind::NativeBinary
+            {
+                return Err(ManifestError::InvalidSpec {
+                    archive_path: artifact.archive_path.clone(),
+                    source: ModuleSpecError::UnsupportedKindOnMacos(artifact.kind),
+                });
+            }
             if let Some(spec) = &artifact.spec {
                 if format_version.is_none() {
                     return Err(ManifestError::BaselineWithSpec(
                         artifact.archive_path.clone(),
                     ));
                 }
+                check_launchd_format(spec, format_version, &artifact.archive_path)?;
                 crate::module_spec::validate_for_os(
                     spec,
                     &artifact.component,
@@ -2050,6 +2095,7 @@ mod tests {
     /// A spec a `native-binary` artifact of component `example` may declare.
     fn module_spec() -> ModuleSpec {
         ModuleSpec {
+            launchd: None,
             unit: Some(UnitTemplate {
                 description: "Example module".to_string(),
                 after: vec![SystemdTarget::NetworkOnline],
@@ -4924,6 +4970,289 @@ mod tests {
         }
     }
 
+    mod launchd_tests {
+        use super::*;
+        use crate::module_spec::{KeepAlive, LaunchdTemplate, RunAs};
+        use crate::render::{RenderError, render_launchd};
+
+        fn launchd_spec() -> ModuleSpec {
+            let mut spec = module_spec();
+            spec.unit = None;
+            spec.launchd = Some(LaunchdTemplate {
+                program_arguments: vec![Arg::Var(RenderVar::ArtifactPath)],
+                working_directory: Some(Arg::Var(RenderVar::DataDir)),
+                environment: vec![("NAME".into(), Arg::Literal("value".into()))],
+                keep_alive: KeepAlive::Always,
+                throttle_interval: 10,
+                exit_timeout: 30,
+                run_as: None,
+            });
+            spec
+        }
+
+        fn build_at(
+            version: Option<u32>,
+            artifact: PayloadArtifact,
+        ) -> Result<PayloadManifest, ManifestError> {
+            let artifacts = vec![artifact];
+            PayloadManifest::from_parts(
+                version,
+                None,
+                false,
+                version.map(|_| members_for(&artifacts)),
+                super::super::typed_parts(artifacts),
+                None,
+            )
+        }
+
+        fn json_at(version: Option<u32>, artifact: &PayloadArtifact) -> String {
+            let mut value = serde_json::json!({"artifacts": [artifact]});
+            if let Some(version) = version {
+                value["format_version"] = version.into();
+                value["archive_members"] =
+                    serde_json::to_value(members_for(std::slice::from_ref(artifact))).unwrap();
+            }
+            value.to_string()
+        }
+
+        #[test]
+        fn launchd_is_gated_on_every_read_and_construction_path() {
+            assert_eq!(super::super::LAUNCHD_FORMAT_VERSION, 10);
+            for os in [TargetOs::Linux, TargetOs::Macos] {
+                for version in [None, Some(9), Some(10)] {
+                    let mut artifact = artifact(
+                        "bin/native",
+                        ArtifactKind::NativeBinary,
+                        &[Disposition::Install],
+                    );
+                    artifact.target_os = os;
+                    artifact.spec = Some(launchd_spec());
+                    if version.is_none() {
+                        artifact.commit = None;
+                    }
+                    let json = json_at(version, &artifact);
+                    let built = build_at(version, artifact);
+                    let parsed =
+                        PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION);
+                    let decoded = serde_json::from_str::<PayloadManifest>(&json);
+                    if version == Some(10) && os == TargetOs::Macos {
+                        assert_eq!(built.unwrap(), parsed.unwrap());
+                        decoded.unwrap();
+                    } else {
+                        assert!(built.is_err(), "{json}");
+                        assert!(parsed.is_err(), "{json}");
+                        assert!(decoded.is_err(), "{json}");
+                    }
+                }
+            }
+            // Isolate the template gate from the target-OS gate using Linux.
+            let mut artifact = artifact(
+                "bin/native",
+                ArtifactKind::NativeBinary,
+                &[Disposition::Install],
+            );
+            artifact.spec = Some(launchd_spec());
+            assert!(matches!(
+                build_at(Some(9), artifact.clone()),
+                Err(ManifestError::LaunchdBeforeFormat {
+                    format_version: 9,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                refused_by_both_doors(&json_at(Some(9), &artifact)),
+                ManifestError::LaunchdBeforeFormat {
+                    format_version: 9,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                manifest_of(None, vec![artifact]),
+                Err(ManifestError::LaunchdBeforeFormat {
+                    format_version: 9,
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn macos_rejects_every_non_native_kind_even_without_a_spec() {
+            for kind in [
+                ArtifactKind::ComposeBundle,
+                ArtifactKind::StaticAssets,
+                ArtifactKind::ContainerImage,
+            ] {
+                for spec in [None, Some(launchd_spec())] {
+                    let mut artifact = artifact("bin/a", kind, &[Disposition::Install]);
+                    artifact.target_os = TargetOs::Macos;
+                    artifact.spec = spec;
+                    let json = json_at(Some(10), &artifact);
+                    for result in [
+                        build_at(Some(10), artifact),
+                        PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION),
+                    ] {
+                        assert!(
+                            matches!(result, Err(ManifestError::InvalidSpec { source: ModuleSpecError::UnsupportedKindOnMacos(got), .. }) if got == kind)
+                        );
+                    }
+                    assert!(serde_json::from_str::<PayloadManifest>(&json).is_err());
+                }
+            }
+        }
+
+        #[test]
+        fn linux_pairing_and_unitless_artifacts_keep_their_rules() {
+            for kind in [
+                ArtifactKind::NativeBinary,
+                ArtifactKind::ComposeBundle,
+                ArtifactKind::StaticAssets,
+                ArtifactKind::ContainerImage,
+            ] {
+                for with_spec in [false, true] {
+                    let mut artifact = artifact("bin/a", kind, &[Disposition::Install]);
+                    if with_spec {
+                        let mut spec = module_spec();
+                        if matches!(
+                            kind,
+                            ArtifactKind::StaticAssets | ArtifactKind::ContainerImage
+                        ) {
+                            spec.unit = None;
+                        }
+                        artifact.spec = Some(spec);
+                    }
+                    let json = json_at(Some(10), &artifact);
+                    build_at(Some(10), artifact).unwrap();
+                    PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION)
+                        .unwrap();
+                    serde_json::from_str::<PayloadManifest>(&json).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn macos_refuses_a_unit_with_or_without_launchd() {
+            for launchd in [None, launchd_spec().launchd] {
+                let mut spec = module_spec();
+                spec.launchd = launchd;
+                assert!(matches!(
+                    crate::module_spec::validate_for_os(
+                        &spec,
+                        "example",
+                        ArtifactKind::NativeBinary,
+                        TargetOs::Macos
+                    ),
+                    Err(ModuleSpecError::UnexpectedUnit(ArtifactKind::NativeBinary))
+                ));
+                let ctx = crate::render::RenderContext {
+                    artifact_path: "/a",
+                    config_path: "/c",
+                    data_dir: "/d",
+                    instance_id: "001",
+                    hostname: "host",
+                    domain: "example.test",
+                    cert_path: "/cert",
+                    key_path: "/key",
+                    ca_bundle_path: "/ca",
+                    manager_endpoint: None,
+                    service_account: None,
+                    privilege_profile: None,
+                    namespace: "example",
+                    service_name: "example",
+                    instance: None,
+                    component: "example",
+                    kind: ArtifactKind::NativeBinary,
+                };
+                assert!(matches!(
+                    render_launchd(&spec, &ctx),
+                    Err(RenderError::InvalidSpec(ModuleSpecError::UnexpectedUnit(_)))
+                ));
+                let mut artifact = artifact(
+                    "bin/native",
+                    ArtifactKind::NativeBinary,
+                    &[Disposition::Install],
+                );
+                artifact.target_os = TargetOs::Macos;
+                artifact.spec = Some(spec);
+                let json = json_at(Some(10), &artifact);
+                assert!(matches!(
+                    build_at(Some(10), artifact),
+                    Err(ManifestError::InvalidSpec {
+                        source: ModuleSpecError::UnexpectedUnit(_),
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    refused_by_both_doors(&json),
+                    ManifestError::InvalidSpec {
+                        source: ModuleSpecError::UnexpectedUnit(_),
+                        ..
+                    }
+                ));
+            }
+        }
+
+        #[test]
+        fn macos_requires_launchd_only_when_a_native_binary_declares_a_spec() {
+            let mut artifact = artifact(
+                "bin/native",
+                ArtifactKind::NativeBinary,
+                &[Disposition::Install],
+            );
+            artifact.target_os = TargetOs::Macos;
+            let json = json_at(Some(10), &artifact);
+            build_at(Some(10), artifact.clone()).unwrap();
+            PayloadManifest::parse(json.as_bytes(), LEGACY_UNVERSIONED_FOOTER_VERSION).unwrap();
+            serde_json::from_str::<PayloadManifest>(&json).unwrap();
+            let mut spec = launchd_spec();
+            spec.launchd = None;
+            artifact.spec = Some(spec);
+            let json = json_at(Some(10), &artifact);
+            assert!(matches!(
+                build_at(Some(10), artifact),
+                Err(ManifestError::InvalidSpec {
+                    source: ModuleSpecError::MissingLaunchd,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                refused_by_both_doors(&json),
+                ManifestError::InvalidSpec {
+                    source: ModuleSpecError::MissingLaunchd,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn spec_digest_covers_each_launchd_field() {
+            let original = launchd_spec();
+            let digest = |spec| {
+                let mut artifact = artifact(
+                    "bin/native",
+                    ArtifactKind::NativeBinary,
+                    &[Disposition::Install],
+                );
+                artifact.target_os = TargetOs::Macos;
+                artifact.spec = Some(spec);
+                build_at(Some(10), artifact).unwrap().spec_digest()
+            };
+            let expected = digest(original.clone());
+            let edits: [fn(&mut LaunchdTemplate); 6] = [
+                |t| t.program_arguments.push(Arg::Literal("--flag".into())),
+                |t| t.working_directory = None,
+                |t| t.environment.clear(),
+                |t| t.throttle_interval += 1,
+                |t| t.exit_timeout += 1,
+                |t| t.run_as = Some(RunAs::Root),
+            ];
+            for edit in edits {
+                let mut spec = original.clone();
+                edit(spec.launchd.as_mut().unwrap());
+                assert_ne!(digest(spec), expected);
+            }
+        }
+    }
+
     /// Format 10: the target operating system on each artifact and the
     /// content-free `restart` and `none` reloads, each refused below it on
     /// every read door and on construction.
@@ -4973,7 +5302,18 @@ mod tests {
         /// A manifest at `version` whose one `bin/c` entry, built for `os`
         /// (absent when `None`), declares a spec with `reload`.
         fn reload_manifest_json(version: u32, os: Option<&str>, reload: &str) -> String {
-            let entry = entry_json_with_spec("bin/c", Some(GIT_COMMIT), &spec_with_reload(reload));
+            let mut spec = spec_with_reload(reload);
+            if os == Some("macos") {
+                let mut value: serde_json::Value = serde_json::from_str(&spec).unwrap();
+                value.as_object_mut().unwrap().remove("unit");
+                value["launchd"] = serde_json::json!({
+                    "program_arguments": [{"var": "artifact-path"}],
+                    "environment": [], "keep_alive": "always",
+                    "throttle_interval": 10, "exit_timeout": 30
+                });
+                spec = value.to_string();
+            }
+            let entry = entry_json_with_spec("bin/c", Some(GIT_COMMIT), &spec);
             let entry = match os {
                 Some(os) => entry.replacen(
                     r#""target_arch":"x86_64","#,
@@ -5317,8 +5657,6 @@ mod tests {
 
         #[test]
         fn a_macos_artifact_keeps_the_content_bearing_reloads() {
-            // Until the launchd template lands, a macos artifact is held to
-            // today's per-kind rules and nothing more.
             accepted_by_both_doors(&reload_manifest_json(
                 TARGET_OS_FORMAT_VERSION,
                 Some("macos"),

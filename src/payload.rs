@@ -4055,6 +4055,7 @@ mod tests {
     /// binary.
     fn module_spec() -> ModuleSpec {
         ModuleSpec {
+            launchd: None,
             unit: Some(UnitTemplate {
                 description: "Roxyd host agent".to_string(),
                 after: vec![SystemdTarget::NetworkOnline],

@@ -7,9 +7,10 @@
 //! image artifact makes about its owner, references, platform and provenance,
 //! the declarative per-module install
 //! spec a package carries in its manifest with the systemd serialization rule its
-//! strings are held to, the generic renderer that turns such a spec into a systemd
-//! unit, the one package verifier both the control plane and the root daemon reach
-//! a verdict through, the finite resource policy the full-content package APIs
+//! strings are held to and a closed launchd template, the generic renderer that
+//! turns such a spec into a systemd unit or a fixed-byte launchd plist, the one
+//! package verifier both the control plane and the root daemon reach a verdict
+//! through, the finite resource policy the full-content package APIs
 //! will enforce, the trust-set generation document that verifier's material
 //! is delivered as together with the reader that refuses a malformed one, the
 //! on-host release-trust tree that document is installed into and the constructor

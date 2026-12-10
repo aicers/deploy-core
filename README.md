@@ -13,7 +13,8 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
   rides in: a self-extracting payload appended to a base executable, and the very
   same container with no base as a `.pkg` module package, read by one reader.
 - **module_spec** — the declarative per-module install spec a package carries in
-  its manifest (unit template, bootroot registration template, placement class),
+  its manifest (systemd or launchd template, bootroot registration template,
+  placement class),
   and the validator every read path runs over it.
 - **image** — the typed declaration a container image artifact makes from
   manifest format 6 on: its owning namespace and component, its dependency
@@ -26,7 +27,8 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
   whether a package-declared string is representable in a unit file at all and
   turns a host-resolved value into directive text.
 - **render** — the generic, catalogue-free renderer that turns a declared spec
-  plus a host-resolved render context into unit text and a unit file name, the
+  plus a host-resolved render context into systemd unit text or a fixed-byte
+  launchd plist and its file name, the
   root-run `.path` and `.service` pair that restarts a unit after its
   certificate, key or CA bundle changes, and the placement check that says
   whether the artifact belongs on this host.

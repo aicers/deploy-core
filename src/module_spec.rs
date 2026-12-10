@@ -1,19 +1,19 @@
 //! The declarative per-module install spec a package carries in its manifest.
 //!
 //! A package **declares** how it is installed instead of an engine hardcoding
-//! it per component: a [`ModuleSpec`] is the systemd unit template, the
+//! it per component: a [`ModuleSpec`] is the systemd or launchd template, the
 //! host-agnostic bootroot registration template, and the placement rule for one
 //! artifact. Because a root daemon executes what it reads here, the spec rides
 //! inside the manifest block and is covered by the manifest's integrity checks;
 //! nothing a consumer renders or executes rides outside it.
 //!
-//! Everything in the spec is a closed record or a closed enum. The unit
-//! template is structured directives with typed argv elements rather than free
+//! Everything in the spec is a closed record or a closed enum. The service
+//! templates are structured fields with typed argv elements rather than free
 //! text with placeholders, so an unknown variable is *unrepresentable* — it
 //! fails to deserialize rather than rendering an empty string or a literal
 //! `{{config}}` into a root-executed `ExecStart=`. There is deliberately no
-//! free-form directive field, no raw unit-text field, and no way for package
-//! data to name a service account, an arbitrary group or an arbitrary
+//! free-form directive field, no raw unit-text or plist field, and no way for
+//! package data to name a service account, an arbitrary group or an arbitrary
 //! capability: a unit may only declare, through the closed [`RunAs`], that it
 //! runs as root, through the closed [`SupplementaryGroup`] list, which of a
 //! fixed set of groups its account additionally joins, and, through
@@ -40,16 +40,16 @@ const MAX_DNS_LABEL_LEN: usize = 63;
 /// Maximum length of a Docker container name, in octets.
 const MAX_CONTAINER_NAME_LEN: usize = 255;
 
-/// How one artifact is installed: its unit, its registration, and where it
+/// How one artifact is installed: its service template, registration, and where it
 /// belongs.
 ///
 /// The spec deliberately does **not** re-declare the artifact's
 /// [`ArtifactKind`] — the kind is already on the enclosing artifact and a
 /// second copy could disagree with it — and carries neither a service account
 /// (a closed compile-time enum that can never come from package data) nor a
-/// unit file name (derived host-side by the renderer). A unit may only declare,
-/// through [`UnitTemplate::run_as`], that it runs as root, through
-/// [`UnitTemplate::supplementary_groups`], which groups from the closed
+/// service file name (derived host-side by the renderer). Either service template
+/// may declare root execution through [`RunAs`]. A unit may additionally declare,
+/// through [`UnitTemplate::supplementary_groups`], which groups from the closed
 /// [`SupplementaryGroup`] list its account additionally joins, and, through
 /// [`UnitTemplate::privilege_profiles`], the privilege sets a caller selects
 /// among per instance. Nothing in the spec says which profile applies.
@@ -57,7 +57,7 @@ const MAX_CONTAINER_NAME_LEN: usize = 255;
 /// The wire form of this type and of every type nested in it is hashed by
 /// [`PayloadManifest::spec_digest`](crate::manifest::PayloadManifest::spec_digest),
 /// a digest separately built consumers must agree on across releases. So
-/// every field added here or at any depth below is
+/// every field added to an existing record here or at any depth below is
 /// `#[serde(default, skip_serializing_if = ...)]`, absent from the wire form
 /// at its default, and no existing field or variant changes its serialized
 /// form: its key, the representation of its value, or a variant's wire
@@ -67,15 +67,47 @@ const MAX_CONTAINER_NAME_LEN: usize = 255;
 pub struct ModuleSpec {
     /// The systemd unit to render, when this artifact's kind has one.
     ///
-    /// Required for [`ArtifactKind::NativeBinary`] and
-    /// [`ArtifactKind::ComposeBundle`], and absent for
-    /// [`ArtifactKind::StaticAssets`] and [`ArtifactKind::ContainerImage`].
+    /// Required for Linux [`ArtifactKind::NativeBinary`] and
+    /// [`ArtifactKind::ComposeBundle`], and absent for all other kinds and macOS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<UnitTemplate>,
+    /// The launchd template, required only for macOS native binaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launchd: Option<LaunchdTemplate>,
     /// The host-agnostic half of this module's bootroot registration.
     pub registration: RegistrationTemplate,
     /// Which class of host the module is placed on.
     pub placement: PlacementClass,
+}
+
+/// A closed structured launchd daemon, with typed arguments and no raw plist text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchdTemplate {
+    /// Non-empty argv beginning with [`RenderVar::ArtifactPath`].
+    pub program_arguments: Vec<Arg>,
+    /// Optional working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<Arg>,
+    /// Environment entries in declared order, with shell-variable-shaped keys.
+    pub environment: Vec<(String, Arg)>,
+    /// The daemon's restart policy.
+    pub keep_alive: KeepAlive,
+    /// Minimum interval between launches, in seconds; at least one.
+    pub throttle_interval: u32,
+    /// Time from SIGTERM to SIGKILL, in seconds; at least one.
+    pub exit_timeout: u32,
+    /// Explicit root execution; absence requires a host-supplied service account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_as: Option<RunAs>,
+}
+
+/// The closed launchd keep-alive policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeepAlive {
+    /// Always restarts the daemon, rendering `KeepAlive` as true.
+    Always,
 }
 
 /// A closed structured systemd unit: named directives with typed values, never
@@ -430,16 +462,15 @@ impl RestartPolicy {
     }
 }
 
-/// The account a unit declares it runs as.
+/// The account a service template declares it runs as.
 ///
-/// Closed on purpose, with one variant: package data can declare that its unit
-/// runs as root and can never name an account. There is no unit-file spelling,
-/// because the variant renders as the absence of a `User=` line rather than as
-/// a value.
+/// Closed on purpose, with one variant: package data can declare that its service
+/// runs as root and can never name an account. The variant omits the systemd
+/// `User=` line or launchd's `UserName` and `GroupName` keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RunAs {
-    /// The unit runs as root.
+    /// The service runs as root.
     Root,
 }
 
@@ -476,11 +507,11 @@ impl SupplementaryGroup {
     }
 }
 
-/// One element of a unit-file argument list.
+/// One element of a systemd or launchd template's argument list.
 ///
 /// Typed argv elements are what make an unknown variable unrepresentable: a
 /// name outside [`RenderVar`] fails to deserialize on every read path rather
-/// than reaching a rendered `ExecStart=`.
+/// than reaching a rendered service command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Arg {
@@ -490,7 +521,7 @@ pub enum Arg {
     Var(RenderVar),
 }
 
-/// A value a unit template refers to and the renderer resolves on the host.
+/// A value a service template refers to and the renderer resolves on the host.
 ///
 /// Closed on purpose, and extended only by adding a variant here — never by a
 /// free-form escape hatch.
@@ -640,9 +671,30 @@ pub enum ModuleSpecError {
     /// The artifact's kind requires a unit template and the spec carries none.
     #[error("a spec on a `{0:?}` artifact must carry a unit template")]
     MissingUnit(ArtifactKind),
-    /// The artifact's kind has no unit and the spec declared one.
+    /// The artifact's kind or target OS forbids a unit and the spec declared one.
     #[error("a spec on a `{0:?}` artifact must not carry a unit template")]
     UnexpectedUnit(ArtifactKind),
+    /// A macOS native binary declared no launchd template.
+    #[error("a macOS native-binary spec must carry a launchd template")]
+    MissingLaunchd,
+    /// A Linux artifact declared a launchd template.
+    #[error("a Linux artifact must not carry a launchd template")]
+    UnexpectedLaunchd,
+    /// macOS supports only native-binary artifacts, including without a spec.
+    #[error("macOS does not support artifact kind `{0:?}`")]
+    UnsupportedKindOnMacos(ArtifactKind),
+    /// `program_arguments` was empty.
+    #[error("launchd template `program_arguments` is empty")]
+    EmptyProgramArguments,
+    /// The first program argument was not the artifact path variable.
+    #[error("launchd template `program_arguments` must begin with `artifact-path`")]
+    ProgramArgumentsNotArtifactPath,
+    /// The throttle interval was zero.
+    #[error("launchd template `throttle_interval` must be at least one second")]
+    ZeroThrottleInterval,
+    /// The exit timeout was zero.
+    #[error("launchd template `exit_timeout` must be at least one second")]
+    ZeroExitTimeout,
     /// `description` was empty.
     #[error("unit template `description` is empty")]
     EmptyDescription,
@@ -784,16 +836,16 @@ pub fn validate(
 /// being installed, not catalogue lookups. This is what the manifest read path
 /// calls.
 ///
-/// The kind rule applies to declared specs only — an artifact that declares no
-/// spec is untouched and stays valid for every kind. [`PlacementClass`] needs
-/// no check here: it is closed, so a value outside the two variants never
-/// deserializes. A macOS artifact is otherwise held to the same per-kind rules
-/// as a Linux one.
+/// Linux native binaries and compose bundles require a unit and forbid launchd;
+/// other Linux kinds forbid both. macOS supports only native binaries and
+/// requires launchd instead of a unit. For artifacts without a spec, the manifest
+/// read path still refuses unsupported macOS kinds. [`PlacementClass`] is closed
+/// and needs no further check here.
 ///
 /// # Errors
 ///
 /// Returns the [`ModuleSpecError`] variant naming the first rule violated: the
-/// kind-conditional unit rule, the unit-template shape rules, the
+/// OS/kind pairing rules, the systemd or launchd template shape rules, the
 /// character-rejection rule of [`crate::systemd::is_representable`], or the
 /// registration-template rules and their domain grammars, the last of them
 /// [`ModuleSpecError::RestartOnMacos`].
@@ -803,20 +855,70 @@ pub fn validate_for_os(
     kind: ArtifactKind,
     target_os: TargetOs,
 ) -> Result<(), ModuleSpecError> {
-    match (kind, spec.unit.as_ref()) {
-        (ArtifactKind::NativeBinary | ArtifactKind::ComposeBundle, None) => {
-            return Err(ModuleSpecError::MissingUnit(kind));
+    match target_os {
+        TargetOs::Linux => {
+            if spec.launchd.is_some() {
+                return Err(ModuleSpecError::UnexpectedLaunchd);
+            }
+            match (kind, spec.unit.as_ref()) {
+                (ArtifactKind::NativeBinary | ArtifactKind::ComposeBundle, None) => {
+                    return Err(ModuleSpecError::MissingUnit(kind));
+                }
+                (ArtifactKind::StaticAssets | ArtifactKind::ContainerImage, Some(_)) => {
+                    return Err(ModuleSpecError::UnexpectedUnit(kind));
+                }
+                _ => {}
+            }
         }
-        (ArtifactKind::StaticAssets | ArtifactKind::ContainerImage, Some(_)) => {
-            return Err(ModuleSpecError::UnexpectedUnit(kind));
+        TargetOs::Macos => {
+            if kind != ArtifactKind::NativeBinary {
+                return Err(ModuleSpecError::UnsupportedKindOnMacos(kind));
+            }
+            if spec.unit.is_some() {
+                return Err(ModuleSpecError::UnexpectedUnit(kind));
+            }
+            let launchd = spec
+                .launchd
+                .as_ref()
+                .ok_or(ModuleSpecError::MissingLaunchd)?;
+            validate_launchd(launchd)?;
         }
-        _ => {}
     }
 
     if let Some(unit) = &spec.unit {
         validate_unit(unit)?;
     }
     validate_registration(&spec.registration, component, target_os)
+}
+
+/// Validates launchd's closed fields and the same literals accepted by units.
+fn validate_launchd(template: &LaunchdTemplate) -> Result<(), ModuleSpecError> {
+    let first = template
+        .program_arguments
+        .first()
+        .ok_or(ModuleSpecError::EmptyProgramArguments)?;
+    if *first != Arg::Var(RenderVar::ArtifactPath) {
+        return Err(ModuleSpecError::ProgramArgumentsNotArtifactPath);
+    }
+    for arg in &template.program_arguments {
+        validate_arg(arg, false)?;
+    }
+    if let Some(directory) = &template.working_directory {
+        validate_arg(directory, false)?;
+    }
+    for (key, value) in &template.environment {
+        if !is_environment_key(key) {
+            return Err(ModuleSpecError::InvalidEnvironmentKey(key.clone()));
+        }
+        validate_arg(value, false)?;
+    }
+    if template.throttle_interval == 0 {
+        return Err(ModuleSpecError::ZeroThrottleInterval);
+    }
+    if template.exit_timeout == 0 {
+        return Err(ModuleSpecError::ZeroExitTimeout);
+    }
+    Ok(())
 }
 
 /// Validates the unit-template shape rules and the strings that become
@@ -1089,9 +1191,9 @@ mod tests {
     use std::str::FromStr;
 
     use super::{
-        Arg, Capability, MemlockLimit, ModuleSpec, ModuleSpecError, PlacementClass,
-        PrivilegeProfile, PrivilegeProfileName, RegistrationTemplate, ReloadSpec, RenderVar,
-        RestartPolicy, RunAs, SupplementaryGroup, SystemdTarget, UnitTemplate,
+        Arg, Capability, KeepAlive, LaunchdTemplate, MemlockLimit, ModuleSpec, ModuleSpecError,
+        PlacementClass, PrivilegeProfile, PrivilegeProfileName, RegistrationTemplate, ReloadSpec,
+        RenderVar, RestartPolicy, RunAs, SupplementaryGroup, SystemdTarget, UnitTemplate,
         UnknownPrivilegeProfileName, validate, validate_for_os,
     };
     use crate::manifest::{ArtifactKind, TargetOs};
@@ -1138,6 +1240,7 @@ mod tests {
     fn spec(unit: Option<UnitTemplate>) -> ModuleSpec {
         ModuleSpec {
             unit,
+            launchd: None,
             registration: registration("example"),
             placement: PlacementClass::CoreHosts,
         }
@@ -1451,6 +1554,18 @@ mod tests {
     fn validate_reload_on(reload: ReloadSpec, os: TargetOs) -> Result<(), ModuleSpecError> {
         let mut declared = spec(Some(review_unit()));
         declared.registration.reload = reload;
+        if os == TargetOs::Macos {
+            declared.unit = None;
+            declared.launchd = Some(LaunchdTemplate {
+                program_arguments: vec![Arg::Var(RenderVar::ArtifactPath)],
+                working_directory: None,
+                environment: Vec::new(),
+                keep_alive: KeepAlive::Always,
+                throttle_interval: 10,
+                exit_timeout: 30,
+                run_as: None,
+            });
+        }
         validate_for_os(&declared, "example", ArtifactKind::NativeBinary, os)
     }
 
