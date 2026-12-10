@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>clumit-security-flared-001</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/clumit-security/bin/flared</string>
+		<string>--config</string>
+		<string>/private/etc/clumit-security/modules/flared/001/config.toml</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/private/var/lib/clumit-security/modules/flared/001</string>
+	<key>UserName</key>
+	<string>clumit-security</string>
+	<key>GroupName</key>
+	<string>clumit-security</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>ExitTimeOut</key>
+	<integer>30</integer>
+	<key>StandardOutPath</key>
+	<string>/private/var/log/clumit-security/clumit-security-flared-001.stderr.log</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/clumit-security/clumit-security-flared-001.stderr.log</string>
+</dict>
+</plist>

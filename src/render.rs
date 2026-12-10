@@ -1,6 +1,6 @@
 //! The generic renderer that turns a declared [`ModuleSpec`] into systemd unit
-//! text, and the placement check that says whether the artifact belongs on this
-//! host at all.
+//! text or a launchd plist, and the placement check that says whether the
+//! artifact belongs on this host at all.
 //!
 //! Everything here is parameterized by spec data plus a [`RenderContext`], and
 //! nothing in it names a product: there is no component catalogue, no product
@@ -13,26 +13,28 @@
 //! The renderer **renders**; it does not decide when to render. Choosing
 //! between a declared spec and a caller's own per-component renderer, resolving
 //! each context value from an install's layout, writing the file and reloading
-//! systemd are all caller concerns.
+//! the service manager are all caller concerns.
 //!
 //! Two properties are worth stating because they are deliberate rather than
 //! incidental:
 //!
-//! - The whole [`ModuleSpec`] is re-checked by [`crate::module_spec::validate`]
-//!   at its full arity on every call, because this is the last step before a
-//!   root-executed unit reaches disk. The registration template is therefore
-//!   *validated* here and *read* nowhere here: no field of it influences a
+//! - The whole [`ModuleSpec`] is re-checked by
+//!   [`crate::module_spec::validate_for_os`] on every call, because this is the
+//!   last step before a root-executed service template reaches disk. The
+//!   registration template is therefore *validated* here and *read* nowhere
+//!   here: no field of it influences a
 //!   rendered byte, the unit file name, or the placement decision.
-//! - A spec that declares no unit is a valid input, not a refusal. The
+//! - For [`render_unit`], a spec that declares no unit is a valid input. The
 //!   kind-conditional unit rule has exactly one owner — the validator — so a
 //!   caller never has to inspect [`ArtifactKind`] before calling.
 
 use crate::executor::ServiceAccount;
-use crate::manifest::ArtifactKind;
+use crate::layout::Layout;
+use crate::manifest::{ArtifactKind, TargetOs};
 use crate::module_spec::{
     Arg, Capability, MemlockLimit, ModuleSpec, ModuleSpecError, PlacementClass,
     PrivilegeProfileName, RenderVar, RunAs, SupplementaryGroup, SystemdTarget, UnitTemplate,
-    is_dns_label, validate,
+    is_dns_label, validate, validate_for_os,
 };
 use crate::systemd::{self, UnitValue, is_representable};
 
@@ -126,7 +128,8 @@ pub struct RenderContext<'a> {
     /// profile's
     /// [`PrivilegeProfile::run_as`](crate::module_spec::PrivilegeProfile::run_as)
     /// instead of the template's, and a selected profile that does not run as
-    /// root needs `Some`.
+    /// root needs `Some`. A launchd template without `run_as` always needs
+    /// `Some`, and emits both `UserName` and `GroupName` from that account.
     pub service_account: Option<ServiceAccount>,
     /// The privilege profile the caller selected for this instance, or `None`
     /// for a template without [`UnitTemplate::privilege_profiles`].
@@ -135,6 +138,7 @@ pub struct RenderContext<'a> {
     /// here; there is no default, so `None` against such a template is
     /// [`RenderError::MissingPrivilegeProfile`]. A selection against a
     /// template declaring none is [`RenderError::UnexpectedPrivilegeProfile`].
+    /// A launchd template always refuses a selected profile.
     pub privilege_profile: Option<PrivilegeProfileName>,
     /// Unit-file-name prefix. A DNS label.
     pub namespace: &'a str,
@@ -172,6 +176,17 @@ pub struct RenderedUnit {
     /// `-cert-restart.service` from [`render_restart_watch`].
     pub file_name: String,
     /// The unit file's whole text, trailing newline included.
+    pub text: String,
+}
+
+/// A rendered launchd plist, with its label and file name; no file is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPlist {
+    /// The shared service-name stem, without a file extension.
+    pub label: String,
+    /// `<label>.plist`.
+    pub file_name: String,
+    /// The complete XML text, with exactly one trailing newline.
     pub text: String,
 }
 
@@ -235,15 +250,15 @@ pub struct PlacementFacts {
     pub carries_modules: bool,
 }
 
-/// Errors raised while rendering a unit or checking a placement class.
+/// Errors raised while rendering a service template or checking placement.
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
-    /// The declared spec did not pass [`crate::module_spec::validate`]. It is
+    /// The declared spec did not pass [`crate::module_spec::validate_for_os`]. It is
     /// re-checked here because this is the last step before a root-executed
-    /// unit reaches disk.
+    /// service definition reaches disk.
     #[error("the declared module spec is invalid: {0}")]
     InvalidSpec(#[from] ModuleSpecError),
-    /// A host-resolved variable value cannot appear in a unit file, or, for a
+    /// A host-resolved variable value cannot appear in a unit file or plist, or, for a
     /// path [`render_restart_watch`] watches, cannot appear unchanged in its
     /// `PathChanged=` line. Package literals were checked when the manifest
     /// was read; a hostname, a domain or a configured path is host input and
@@ -312,6 +327,12 @@ pub enum RenderError {
         /// The selected profile.
         profile: PrivilegeProfileName,
     },
+    /// A launchd template without `run_as` requires an explicit service account.
+    #[error("the launchd template requires a service account when `run_as` is absent")]
+    MissingServiceAccount,
+    /// A plist string contains a Unicode control character.
+    #[error("a plist string contains a control character: {0:?}")]
+    UnrepresentablePlistValue(String),
     /// The declared placement class does not hold on this host.
     #[error("a `{class:?}` artifact does not belong on this host: {reason}")]
     PlacementRefused {
@@ -320,6 +341,125 @@ pub enum RenderError {
         /// An operator-facing reason naming the fact that was clear.
         reason: &'static str,
     },
+}
+
+/// Renders a macOS native binary's launchd template as fixed-byte XML.
+///
+/// Keys use the canonical launchd order, tabs indent each nesting level, and
+/// each line ends with a newline. Environment entries retain declared order.
+/// The label uses the same stem as systemd units and managed-config log paths.
+/// `RunAtLoad` and `KeepAlive` are always true. No additional keys are emitted.
+///
+/// # Errors
+///
+/// Returns [`RenderError::InvalidSpec`] for an invalid macOS spec, including a
+/// missing launchd template; [`RenderError::UnexpectedPrivilegeProfile`] for a
+/// selected profile; and [`RenderError::MissingServiceAccount`] when `run_as`
+/// is absent and no account was supplied. Invalid name components, unresolved
+/// variables, and resolved values containing control characters or empty
+/// strings return the same errors as [`render_unit`]. Other plist strings
+/// containing control characters return [`RenderError::UnrepresentablePlistValue`].
+pub fn render_launchd(
+    spec: &ModuleSpec,
+    context: &RenderContext<'_>,
+) -> Result<RenderedPlist, RenderError> {
+    validate_for_os(spec, context.component, context.kind, TargetOs::Macos)?;
+    let template = spec
+        .launchd
+        .as_ref()
+        .ok_or(ModuleSpecError::MissingLaunchd)?;
+    if let Some(profile) = context.privilege_profile {
+        return Err(RenderError::UnexpectedPrivilegeProfile { profile });
+    }
+    let account = match template.run_as {
+        Some(RunAs::Root) => None,
+        None => Some(
+            context
+                .service_account
+                .ok_or(RenderError::MissingServiceAccount)?,
+        ),
+    };
+    let label = unit_stem(context.namespace, context.service_name, context.instance)?;
+    let log_path = Layout::for_target_os(context.namespace, TargetOs::Macos)
+        .log_dir()
+        .join(format!("{label}.stderr.log"));
+    let log_path = log_path.display().to_string();
+    let mut text = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n<dict>\n",
+    );
+    plist_string(&mut text, "Label", &label)?;
+    text.push_str("\t<key>ProgramArguments</key>\n\t<array>\n");
+    for arg in &template.program_arguments {
+        text.push_str("\t\t<string>");
+        text.push_str(&xml_escape(&resolve_raw(arg, context)?)?);
+        text.push_str("</string>\n");
+    }
+    text.push_str("\t</array>\n");
+    if let Some(directory) = &template.working_directory {
+        plist_string(
+            &mut text,
+            "WorkingDirectory",
+            &resolve_raw(directory, context)?,
+        )?;
+    }
+    if !template.environment.is_empty() {
+        text.push_str("\t<key>EnvironmentVariables</key>\n\t<dict>\n");
+        for (key, value) in &template.environment {
+            text.push_str("\t\t<key>");
+            text.push_str(&xml_escape(key)?);
+            text.push_str("</key>\n\t\t<string>");
+            text.push_str(&xml_escape(&resolve_raw(value, context)?)?);
+            text.push_str("</string>\n");
+        }
+        text.push_str("\t</dict>\n");
+    }
+    if let Some(account) = account {
+        plist_string(&mut text, "UserName", account.as_str())?;
+        plist_string(&mut text, "GroupName", account.as_str())?;
+    }
+    text.push_str("\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n");
+    plist_integer(&mut text, "ThrottleInterval", template.throttle_interval);
+    plist_integer(&mut text, "ExitTimeOut", template.exit_timeout);
+    plist_string(&mut text, "StandardOutPath", &log_path)?;
+    plist_string(&mut text, "StandardErrorPath", &log_path)?;
+    text.push_str("</dict>\n</plist>\n");
+    Ok(RenderedPlist {
+        file_name: format!("{label}.plist"),
+        label,
+        text,
+    })
+}
+
+/// Appends a string-valued plist entry; keys are fixed by the renderer.
+fn plist_string(text: &mut String, key: &str, value: &str) -> Result<(), RenderError> {
+    text.push_str("\t<key>");
+    text.push_str(key);
+    text.push_str("</key>\n\t<string>");
+    text.push_str(&xml_escape(value)?);
+    text.push_str("</string>\n");
+    Ok(())
+}
+
+/// Appends an unsigned integer entry without any locale-dependent formatting.
+fn plist_integer(text: &mut String, key: &str, value: u32) {
+    text.push_str("\t<key>");
+    text.push_str(key);
+    text.push_str("</key>\n\t<integer>");
+    text.push_str(&value.to_string());
+    text.push_str("</integer>\n");
+}
+
+/// Escapes XML character data without altering its other bytes.
+fn xml_escape(value: &str) -> Result<String, RenderError> {
+    if value.chars().any(char::is_control) {
+        return Err(RenderError::UnrepresentablePlistValue(value.to_string()));
+    }
+    Ok(value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;"))
 }
 
 /// Renders the systemd unit `spec` declares, or reports that it declares none.
@@ -621,8 +761,8 @@ impl From<InvalidNameComponent> for RenderError {
 /// or `<namespace>-<service_name>-<instance>` otherwise, after holding each
 /// component to the DNS-label rule.
 ///
-/// This is the one derivation of a unit's name stem: [`render_unit`] and
-/// [`render_restart_watch`] name their files after it, and
+/// This is the one derivation of a service's name stem: [`render_unit`],
+/// [`render_launchd`] and [`render_restart_watch`] name their files after it, and
 /// [`crate::managed_config`] names a macOS log file after it.
 pub(crate) fn unit_stem(
     namespace: &str,
@@ -793,8 +933,8 @@ fn render_arg(arg: &Arg, context: &RenderContext<'_>) -> Result<String, RenderEr
     })
 }
 
-/// Resolves one argument element to raw text, for the one position — an
-/// environment value — whose escaping happens on the whole `KEY=VALUE`.
+/// Resolves one argument element to raw text for environment values and plist
+/// strings, which each apply their own serialization.
 fn resolve_raw(arg: &Arg, context: &RenderContext<'_>) -> Result<String, RenderError> {
     Ok(match resolve(arg, context)? {
         Resolved::Text(text) => text.to_string(),
@@ -965,6 +1105,7 @@ mod tests {
 
     fn spec(unit: Option<UnitTemplate>) -> ModuleSpec {
         ModuleSpec {
+            launchd: None,
             unit,
             registration: registration(),
             placement: PlacementClass::CoreHosts,
