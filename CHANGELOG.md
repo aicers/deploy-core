@@ -4,6 +4,12 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0](https://github.com/aicers/deploy-core/compare/0.10.1...0.11.0) - 2026-12-10
+
+### Added
+
+- [**breaking**] add launchd templates to module specs and render fixed-byte plists ([#246](https://github.com/aicers/deploy-core/pull/246))
+
 ## [0.10.1](https://github.com/aicers/deploy-core/compare/0.10.0...0.10.1) - 2026-12-09
 
 ### Added
