@@ -73,12 +73,12 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
   publication both consume. `prepare_sign_finalize` composes the three steps
   with one signing callback, validating identically. An upload hop, which
   knows only its deployment namespace in advance, uses `verify_upload`: the
-  same pipeline with the build and architecture taken from the manifest's
-  first artifact entry once both its signatures have verified, returning
-  metadata only — the authenticated manifest, the derived build, the two
-  verifying anchors' `key_id`s and the manifest and package digests — under a
-  disk budget, `upload_staging_bound`, a caller can compute and reserve before
-  the call.
+  same pipeline with the build, operating system and architecture taken from
+  the manifest's first artifact entry once both its signatures have verified,
+  returning metadata only — the authenticated manifest, the derived build,
+  the two verifying anchors' `key_id`s and the manifest and package digests —
+  under a disk budget, `upload_staging_bound`, a caller can compute and
+  reserve before the call.
 - **trust_set** — the generation document that verifier's injected material is
   delivered as, and the reader that refuses a malformed one rather than
   repairing it: a version gate, a structural decode that admits no unknown

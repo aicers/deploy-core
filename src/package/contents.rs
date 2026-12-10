@@ -169,13 +169,14 @@ fn verify_contents_against<R: Read + Seek>(
 /// is reported.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RequestedTarget {
-    /// An architecture-only entry point, which means Linux. An artifact
-    /// differing from it in architecture alone is
-    /// [`ContentError::ArchitectureMismatch`], as it was before artifacts
-    /// named an operating system; one built for another operating system is
-    /// [`ContentError::TargetMismatch`].
+    /// An architecture-only entry point, which means Linux, or an upload whose
+    /// first artifact is built for Linux. An artifact differing from it in
+    /// architecture alone is [`ContentError::ArchitectureMismatch`], as it was
+    /// before artifacts named an operating system; one built for another
+    /// operating system is [`ContentError::TargetMismatch`].
     LinuxArch(TargetArch),
-    /// An operating-system-aware entry point. Every mismatch is
+    /// An operating-system-aware entry point, or an upload whose first
+    /// artifact is built for another operating system. Every mismatch is
     /// [`ContentError::TargetMismatch`].
     Platform(TargetPlatform),
 }
@@ -699,7 +700,9 @@ pub enum ContentError {
     Verify(VerifyError),
 
     /// An artifact is built for another architecture than the one requested,
-    /// by an architecture-only entry point that found it built for Linux.
+    /// by an architecture-only entry point that found it built for Linux, or
+    /// by [`verify_upload`](super::verify_upload) for a package whose first
+    /// artifact, and this one, are built for Linux.
     #[error(
         "artifact `{archive_path}` is built for {}, not the requested {}",
         arch_label(*.actual),
@@ -717,8 +720,11 @@ pub enum ContentError {
     /// An artifact is built for another operating system, or another
     /// architecture, than the target requested.
     ///
-    /// Every mismatch [`verify_contents_for_target`] finds, and an artifact
+    /// Every mismatch [`verify_contents_for_target`] finds, an artifact
     /// [`verify_contents`] finds built for another operating system than
+    /// Linux, and, from [`verify_upload`](super::verify_upload), an artifact
+    /// built for another operating system than the first artifact's, or
+    /// disagreeing in either half with a first artifact not built for
     /// Linux.
     #[error("artifact `{archive_path}` is built for {actual}, not the requested {expected}")]
     TargetMismatch {

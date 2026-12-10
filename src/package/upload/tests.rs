@@ -6,11 +6,15 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use super::*;
+use crate::manifest::{ManifestError, TargetPlatform};
+use crate::module_spec::ReloadSpec;
 use crate::package::contents::tests::fixture::{
-    self, Art, COMMIT, COMPONENT, NAMESPACE, Signer, VERSION, archive, legacy_manifest_bytes,
-    manifest_bytes, mixed, package, undeclared_manifest_bytes, unsigned,
+    self, Art, COMMIT, COMPONENT, NAMESPACE, Signer, VERSION, archive, format_ten_manifest_bytes,
+    format_ten_package, launchd_spec, legacy_manifest_bytes, manifest_bytes, mixed, package,
+    undeclared_manifest_bytes, unsigned,
 };
-use crate::package::{ContentLimits, LimitResource, verify_contents};
+use crate::package::{ContentLimits, LimitResource, verify_contents, verify_contents_for_target};
+use crate::payload::{FORMAT_VERSION, PayloadError};
 use crate::trust_fixture::{anchors_of, default_document, generation_pkg, keypair, public_key_of};
 use crate::verify::{
     ImageVerifyError, SignatureAlgorithm, TRUST_TARGET, TrustSet, UploadRequest, VerifyError,
@@ -722,4 +726,479 @@ fn the_bound_is_the_formula_and_saturates() {
     assert_eq!(upload_staging_bound(&zero, 1), 2);
     assert_eq!(upload_staging_bound(&zero, 5), 10);
     assert_eq!(upload_staging_bound(&zero, 6), 10);
+}
+
+// ---------------------------------------------------------------------------
+// The operating system the manifest names
+// ---------------------------------------------------------------------------
+
+/// Runs [`verify_contents_for_target`] as the parity criterion states for a
+/// package whose first artifact is not built for Linux: the fixture's true
+/// build, the namespace, the first artifact's own platform, and
+/// `RetainedDisk` set to the upload bound for the package.
+fn contents_for_target_with(
+    bytes: &[u8],
+    trust: &TrustSet,
+    build: &Art,
+) -> Result<crate::package::VerifiedContents, ContentError> {
+    let dir = staging();
+    let request = VerifyRequest::for_namespaced_package(
+        &build.component,
+        &build.version,
+        &build.commit,
+        NAMESPACE,
+    )
+    .expect("a namespaced request");
+    verify_contents_for_target(
+        Cursor::new(bytes),
+        trust,
+        &request,
+        build.artifact().target_platform(),
+        &bounded_limits(bytes),
+        dir.path(),
+    )
+}
+
+/// Asserts `verify_upload` and `verify_contents_for_target` — called with
+/// `build`, the namespace and `build`'s platform, under the bound — agree
+/// variant for variant, and returns the upload's result.
+#[track_caller]
+fn assert_target_parity(
+    label: &str,
+    bytes: &[u8],
+    trust: &TrustSet,
+    build: &Art,
+) -> Result<VerifiedUpload, ContentError> {
+    let uploaded = upload(bytes, trust);
+    let contents = contents_for_target_with(bytes, trust, build);
+    match (&uploaded, &contents) {
+        (Ok(uploaded), Ok(contents)) => {
+            assert_eq!(uploaded.manifest(), contents.manifest(), "{label}");
+            assert_eq!(
+                uploaded.package_sha256(),
+                contents.package_bytes().sha256(),
+                "{label}"
+            );
+        }
+        (Err(uploaded), Err(contents)) => {
+            assert_eq!(format!("{uploaded:?}"), format!("{contents:?}"), "{label}");
+        }
+        (uploaded, contents) => panic!("{label}: upload {uploaded:?}, contents {contents:?}"),
+    }
+    uploaded
+}
+
+/// A macOS native binary at `path` built for `arch`.
+fn mac(path: &str, arch: TargetArch) -> Art {
+    Art::native(path, b"\xcf\xfa\xed\xfe mach-o")
+        .on(arch)
+        .on_os(TargetOs::Macos)
+}
+
+/// A package shaped like `flared`: one `macos`/`aarch64` native binary of
+/// component `flared` declaring a launchd spec.
+fn flared() -> Vec<Art> {
+    vec![
+        mac("bin/flared", TargetArch::Aarch64)
+            .of("flared")
+            .with_spec(launchd_spec("flared")),
+    ]
+}
+
+/// A `macos`/`aarch64`-first package whose second entry is built for Linux.
+fn macos_then_linux() -> Vec<Art> {
+    vec![
+        mac("bin/tool", TargetArch::Aarch64),
+        Art::native("bin/tool-linux", b"\x7fELF tool").on(TargetArch::Aarch64),
+    ]
+}
+
+/// A `macos`/`aarch64`-first package whose second entry is built for
+/// `x86_64`.
+fn macos_two_architectures() -> Vec<Art> {
+    vec![
+        mac("bin/tool", TargetArch::Aarch64),
+        mac("bin/tool-x86", TargetArch::X86_64),
+    ]
+}
+
+/// `arts`' format-10 manifest JSON, edited by `edit` before it is signed.
+fn edited_format_ten(arts: &[Art], edit: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&format_ten_manifest_bytes(arts)).expect("the fixture is JSON");
+    edit(&mut value);
+    serde_json::to_vec(&value).expect("json serializes")
+}
+
+/// A signed package of `arts` whose format-10 manifest is stamped 9.
+fn format_nine_naming_macos(signer: &Signer, arts: &[Art]) -> Vec<u8> {
+    let manifest = edited_format_ten(arts, |value| value["format_version"] = 9.into());
+    signer.container(&manifest, &archive(arts))
+}
+
+/// A signed package of `arts` whose format-10 manifest carries no
+/// `format_version`.
+fn unversioned_naming_macos(signer: &Signer, arts: &[Art]) -> Vec<u8> {
+    let manifest = edited_format_ten(arts, |value| {
+        value
+            .as_object_mut()
+            .expect("a manifest is an object")
+            .remove("format_version");
+    });
+    signer.container(&manifest, &archive(arts))
+}
+
+/// Every `macos`-first package signed honestly by `signer`, with the entry
+/// whose build and platform are its true ones: the accepted fixtures, then
+/// those refused past the signature.
+fn macos_cases(signer: &Signer) -> Vec<ParityCase> {
+    let trust = signer.trust();
+    let mut cases: Vec<ParityCase> = Vec::new();
+    let mut add = |label: &'static str, bytes: Vec<u8>, arts: &[Art]| {
+        let first = arts.first().expect("a fixture has an entry").clone();
+        cases.push((label, bytes, trust.clone(), first));
+    };
+
+    // Accepted.
+    let arts = flared();
+    add("flared", format_ten_package(signer, &arts), &arts);
+    let arts = vec![mac("bin/tool", TargetArch::Aarch64)];
+    add(
+        "macos aarch64 without a spec",
+        format_ten_package(signer, &arts),
+        &arts,
+    );
+    let arts = vec![mac("bin/tool", TargetArch::X86_64)];
+    add(
+        "macos x86_64 without a spec",
+        format_ten_package(signer, &arts),
+        &arts,
+    );
+
+    // Refused past the signature.
+    let arts = macos_then_linux();
+    add("macos then linux", format_ten_package(signer, &arts), &arts);
+    let arts = macos_two_architectures();
+    add(
+        "macos on two architectures",
+        format_ten_package(signer, &arts),
+        &arts,
+    );
+    let arts = vec![
+        Art::compose("compose.yaml", b"services: {}\n")
+            .on(TargetArch::Aarch64)
+            .on_os(TargetOs::Macos),
+    ];
+    add(
+        "a macos compose bundle",
+        format_ten_package(signer, &arts),
+        &arts,
+    );
+    let arts = flared();
+    add(
+        "macos stamped format 9",
+        format_nine_naming_macos(signer, &arts),
+        &arts,
+    );
+    add(
+        "macos without a format version",
+        unversioned_naming_macos(signer, &arts),
+        &arts,
+    );
+    add(
+        "macos, an archive missing a member",
+        signer.container(
+            &format_ten_manifest_bytes(&macos_then_linux()),
+            &archive(&macos_then_linux()[..1]),
+        ),
+        &macos_then_linux(),
+    );
+    add(
+        "macos, a bad signature",
+        signer.badly_signed(&format_ten_manifest_bytes(&arts), &archive(&arts)),
+        &arts,
+    );
+    cases
+}
+
+#[test]
+fn every_macos_fixture_gets_the_verdict_verify_contents_for_target_gives_its_true_build() {
+    let signer = Signer::new();
+    let mut accepted = 0;
+    for (label, bytes, trust, build) in &macos_cases(&signer) {
+        if assert_target_parity(label, bytes, trust, build).is_ok() {
+            accepted += 1;
+        }
+    }
+    assert_eq!(
+        accepted, 3,
+        "exactly the three accepted macos fixtures verify"
+    );
+}
+
+#[test]
+fn a_flared_shaped_package_verifies_as_its_own_platform() {
+    let signer = Signer::new();
+    let arts = flared();
+    let manifest_bytes = format_ten_manifest_bytes(&arts);
+    let bytes = format_ten_package(&signer, &arts);
+    let verified = upload(&bytes, &signer.trust()).expect("the flared package verifies");
+
+    assert_eq!(verified.component(), "flared");
+    assert_eq!(verified.version(), VERSION);
+    assert_eq!(verified.commit(), COMMIT);
+    assert_eq!(verified.target_arch(), TargetArch::Aarch64);
+    assert_eq!(verified.key_id(), signer.key_id());
+    assert_eq!(verified.ml_dsa_87_key_id(), signer.ml_dsa_87_key_id());
+    assert_eq!(
+        verified.manifest(),
+        &PayloadManifest::parse(&manifest_bytes, FORMAT_VERSION).expect("the manifest parses")
+    );
+    assert_eq!(verified.manifest_sha256(), &sha256(&manifest_bytes));
+    assert_eq!(verified.package_sha256(), &sha256(&bytes));
+    assert_eq!(verified.package_len(), len_u64(&bytes));
+
+    let [first] = verified.manifest().artifacts() else {
+        panic!("expected one artifact");
+    };
+    assert_eq!(
+        first.target_platform(),
+        TargetPlatform {
+            os: TargetOs::Macos,
+            arch: TargetArch::Aarch64,
+        }
+    );
+    let spec = first.spec.as_ref().expect("the artifact declares a spec");
+    assert!(spec.unit.is_none());
+    assert!(spec.launchd.is_some());
+    assert_eq!(spec.registration.reload, ReloadSpec::None);
+    assert_eq!(spec.registration.cert_group_gid, None);
+}
+
+#[test]
+fn a_macos_native_binary_without_a_spec_verifies_on_either_architecture() {
+    let signer = Signer::new();
+    for arch in [TargetArch::Aarch64, TargetArch::X86_64] {
+        let arts = vec![mac("bin/tool", arch)];
+        let bytes = format_ten_package(&signer, &arts);
+        let verified = upload(&bytes, &signer.trust()).expect("the package verifies");
+        assert_eq!(verified.component(), COMPONENT);
+        assert_eq!(verified.target_arch(), arch);
+        assert_eq!(
+            verified.manifest_sha256(),
+            &sha256(&format_ten_manifest_bytes(&arts))
+        );
+        assert_eq!(verified.package_sha256(), &sha256(&bytes));
+    }
+}
+
+#[track_caller]
+fn assert_target_mismatch(
+    error: &ContentError,
+    path: &str,
+    expected: (TargetOs, TargetArch),
+    actual: (TargetOs, TargetArch),
+) {
+    let expected = TargetPlatform {
+        os: expected.0,
+        arch: expected.1,
+    };
+    let actual = TargetPlatform {
+        os: actual.0,
+        arch: actual.1,
+    };
+    assert!(
+        matches!(
+            error,
+            ContentError::TargetMismatch { archive_path, expected: e, actual: a }
+                if archive_path == path && *e == expected && *a == actual
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_linux_entry_after_a_macos_first_one_is_a_target_mismatch() {
+    let signer = Signer::new();
+    let bytes = format_ten_package(&signer, &macos_then_linux());
+    assert_target_mismatch(
+        &refused(&bytes, &signer.trust()),
+        "bin/tool-linux",
+        (TargetOs::Macos, TargetArch::Aarch64),
+        (TargetOs::Linux, TargetArch::Aarch64),
+    );
+}
+
+#[test]
+fn another_architecture_after_a_macos_first_entry_is_a_target_mismatch() {
+    let signer = Signer::new();
+    let bytes = format_ten_package(&signer, &macos_two_architectures());
+    assert_target_mismatch(
+        &refused(&bytes, &signer.trust()),
+        "bin/tool-x86",
+        (TargetOs::Macos, TargetArch::Aarch64),
+        (TargetOs::Macos, TargetArch::X86_64),
+    );
+}
+
+#[test]
+fn a_macos_entry_after_a_linux_first_one_is_a_target_mismatch_expecting_linux() {
+    let signer = Signer::new();
+    let arts = vec![
+        Art::native("bin/tool", b"\x7fELF tool"),
+        mac("bin/flared", TargetArch::X86_64),
+    ];
+    let bytes = format_ten_package(&signer, &arts);
+    let error = assert_parity("linux then macos", &bytes, &signer.trust(), &arts[0])
+        .expect_err("the package is refused");
+    assert_target_mismatch(
+        &error,
+        "bin/flared",
+        (TargetOs::Linux, TargetArch::X86_64),
+        (TargetOs::Macos, TargetArch::X86_64),
+    );
+}
+
+#[test]
+fn a_linux_package_verifies_alike_at_format_nine_and_ten() {
+    let signer = Signer::new();
+    for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+        for arts in [native_on(arch), images_on(arch)] {
+            let nine = package(&signer, &arts);
+            let ten = format_ten_package(&signer, &arts);
+            let first = arts.first().expect("an entry");
+            let nine = assert_parity("format 9", &nine, &signer.trust(), first)
+                .expect("format 9 verifies");
+            let ten = assert_parity("format 10", &ten, &signer.trust(), first)
+                .expect("format 10 verifies");
+            for verified in [&nine, &ten] {
+                assert_eq!(verified.component(), first.component);
+                assert_eq!(verified.version(), first.version);
+                assert_eq!(verified.commit(), first.commit);
+                assert_eq!(verified.target_arch(), arch);
+                assert_eq!(verified.key_id(), signer.key_id());
+            }
+            assert_eq!(
+                ten.manifest().artifacts(),
+                nine.manifest().artifacts(),
+                "the two formats read the same artifacts"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_manifest_that_cannot_name_macos_is_refused_by_the_reader() {
+    let signer = Signer::new();
+    let arts = flared();
+
+    let error = refused(&format_nine_naming_macos(&signer, &arts), &signer.trust());
+    assert!(
+        matches!(
+            &error,
+            ContentError::Verify(VerifyError::Payload(PayloadError::InvalidManifest(
+                ManifestError::TargetOsBeforeFormat {
+                    archive_path,
+                    target_os: TargetOs::Macos,
+                    format_version: 9,
+                }
+            ))) if archive_path == "bin/flared"
+        ),
+        "{error:?}"
+    );
+
+    // A signed container is never at the legacy footer version, so a
+    // manifest with no `format_version` is never the pre-versioned baseline
+    // here: the reader names the first baseline term it breaks, the commit,
+    // before any artifact's operating system is read.
+    let error = refused(&unversioned_naming_macos(&signer, &arts), &signer.trust());
+    assert!(
+        matches!(
+            &error,
+            ContentError::Verify(VerifyError::Payload(PayloadError::InvalidManifest(
+                ManifestError::BaselineWithCommit(archive_path)
+            ))) if archive_path == "bin/flared"
+        ),
+        "{error:?}"
+    );
+}
+
+/// The four signature failures over every refusable `macos`-first manifest:
+/// the signature verdict wins every time, as it does for a Linux one.
+#[test]
+fn every_signature_failure_outranks_every_macos_refusal() {
+    let signer = Signer::new();
+    let stranger = Signer::new();
+    let revoked =
+        TrustSet::new(signer.anchors(true), Vec::new(), 0, 0).expect("a revoked-only trust set");
+
+    let flared = flared();
+    let refusable: [(&str, Vec<u8>, Vec<Art>); 4] = [
+        (
+            "macos then linux",
+            format_ten_manifest_bytes(&macos_then_linux()),
+            macos_then_linux(),
+        ),
+        (
+            "macos on two architectures",
+            format_ten_manifest_bytes(&macos_two_architectures()),
+            macos_two_architectures(),
+        ),
+        (
+            "macos stamped format 9",
+            edited_format_ten(&flared, |value| value["format_version"] = 9.into()),
+            flared.clone(),
+        ),
+        ("accepted", format_ten_manifest_bytes(&flared), flared),
+    ];
+    for (label, manifest, arts) in refusable {
+        let block = archive(&arts);
+        let valid = signer.container(&manifest, &block);
+        assert_eq!(
+            upload(&valid, &signer.trust()).is_ok(),
+            label == "accepted",
+            "{label}: signed validly"
+        );
+
+        let unsigned = unsigned(&manifest, &block);
+        assert!(
+            matches!(
+                refused(&unsigned, &signer.trust()),
+                ContentError::Verify(VerifyError::BadSignature {
+                    algorithm: SignatureAlgorithm::Ed25519
+                })
+            ),
+            "{label}: unsigned"
+        );
+
+        let flipped = signer.badly_signed(&manifest, &block);
+        assert!(
+            matches!(
+                refused(&flipped, &signer.trust()),
+                ContentError::Verify(VerifyError::BadSignature {
+                    algorithm: SignatureAlgorithm::Ed25519
+                })
+            ),
+            "{label}: a flipped signature bit"
+        );
+
+        let unknown = stranger.container(&manifest, &block);
+        assert!(
+            matches!(
+                refused(&unknown, &signer.trust()),
+                ContentError::Verify(VerifyError::UnknownKeyId { algorithm: SignatureAlgorithm::Ed25519, key_id })
+                    if key_id == stranger.key_id()
+            ),
+            "{label}: an unknown key"
+        );
+
+        assert!(
+            matches!(
+                refused(&valid, &revoked),
+                ContentError::Verify(VerifyError::RevokedKey { algorithm: SignatureAlgorithm::Ed25519, key_id })
+                    if key_id == signer.key_id()
+            ),
+            "{label}: a revoked key"
+        );
+    }
 }
