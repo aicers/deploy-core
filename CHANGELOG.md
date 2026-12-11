@@ -4,6 +4,12 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.2](https://github.com/aicers/deploy-core/compare/0.11.1...0.11.2) - 2026-12-11
+
+### Other
+
+- cover format-10 builder revalidation for restart and none reloads ([#251](https://github.com/aicers/deploy-core/pull/251))
+
 ## [0.11.1](https://github.com/aicers/deploy-core/compare/0.11.0...0.11.1) - 2026-12-10
 
 ### Added
