@@ -5500,6 +5500,33 @@ mod tests {
         }
 
         #[test]
+        fn a_format_ten_linux_manifest_keeps_restart_and_none_through_the_builder() {
+            for (reload, expected) in [
+                (r#""restart""#, ReloadSpec::Restart),
+                (r#""none""#, ReloadSpec::None),
+            ] {
+                let json =
+                    reload_manifest_json(CONTENT_FREE_RELOAD_FORMAT_VERSION, Some("linux"), reload);
+                let manifest = accepted_by_both_doors(&json)
+                    .with_trust_set(GENERATION)
+                    .expect("a format-10 Linux manifest accepts a trust set with either reload");
+                assert_eq!(manifest.format_version(), Some(10));
+                assert_eq!(manifest.trust_set(), Some(GENERATION));
+                let artifact = only(&manifest);
+                assert_eq!(artifact.target_os, TargetOs::Linux);
+                assert_eq!(
+                    artifact
+                        .spec
+                        .as_ref()
+                        .expect("the spec is carried")
+                        .registration
+                        .reload,
+                    expected,
+                );
+            }
+        }
+
+        #[test]
         fn a_linux_artifact_is_written_without_the_key_and_the_golden_bytes_hold() {
             assert_eq!(
                 serde_json::to_string(&fixed_manifest(false)).expect("serializes"),
