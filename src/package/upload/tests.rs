@@ -1064,13 +1064,17 @@ fn a_linux_package_verifies_alike_at_format_nine_and_ten() {
     let signer = Signer::new();
     for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
         for arts in [native_on(arch), images_on(arch)] {
-            let nine = package(&signer, &arts);
+            let nine_manifest =
+                edited_format_ten(&arts, |value| value["format_version"] = 9.into());
+            let nine = signer.container(&nine_manifest, &archive(&arts));
             let ten = format_ten_package(&signer, &arts);
             let first = arts.first().expect("an entry");
             let nine = assert_parity("format 9", &nine, &signer.trust(), first)
                 .expect("format 9 verifies");
             let ten = assert_parity("format 10", &ten, &signer.trust(), first)
                 .expect("format 10 verifies");
+            assert_eq!(nine.manifest().format_version(), Some(9));
+            assert_eq!(ten.manifest().format_version(), Some(10));
             for verified in [&nine, &ten] {
                 assert_eq!(verified.component(), first.component);
                 assert_eq!(verified.version(), first.version);
