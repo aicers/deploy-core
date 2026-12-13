@@ -12,6 +12,9 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
 - **manifest** / **payload** — the artifact manifest and the container format it
   rides in: a self-extracting payload appended to a base executable, and the very
   same container with no base as a `.pkg` module package, read by one reader.
+  New manifests carry format 10. Readers accept formats 3 through 10 and the
+  unversioned baseline; rewrapping preserves the source manifest and signatures.
+  Readers whose ceiling is 9 refuse every new manifest from this release.
 - **module_spec** — the declarative per-module install spec a package carries in
   its manifest (systemd or launchd template, bootroot registration template,
   placement class),

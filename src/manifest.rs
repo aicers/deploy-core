@@ -39,7 +39,9 @@ use crate::module_spec::{ModuleSpec, ModuleSpecError, ReloadSpec};
 /// ceiling is below *V*. The ceiling therefore equals this constant or exceeds
 /// it by exactly one, and never falls below it, since a build never stamps a
 /// version it cannot read; a test holds the pair to that at compile time.
-pub const MANIFEST_FORMAT_VERSION: u32 = 9;
+///
+/// The current stamp and ceiling are both 10; the reader floor remains 3.
+pub const MANIFEST_FORMAT_VERSION: u32 = 10;
 
 /// Inclusive floor of the `format_version` range this build accepts.
 ///
@@ -1278,17 +1280,9 @@ impl PayloadManifest {
     ///
     /// Returns [`ManifestError`] when an artifact carries no dispositions, uses
     /// an unsafe `archive_path`, shares an `archive_path` with another artifact,
-    /// carries no valid `commit`, is built for an operating system the stamped
-    /// format cannot name ([`ManifestError::TargetOsBeforeFormat`]), uses a
-    /// non-native-binary kind on macOS ([`ManifestError::InvalidSpec`]), declares
-    /// launchd below its format gate ([`ManifestError::LaunchdBeforeFormat`]),
-    /// declares a [`ModuleSpec`] that violates a spec rule, declares
-    /// supplementary groups the stamped format cannot carry
-    /// ([`ManifestError::SupplementaryGroupsBeforeFormat`]), privilege
-    /// profiles it cannot carry
-    /// ([`ManifestError::PrivilegeProfilesBeforeFormat`]) or a reload it
-    /// cannot carry ([`ManifestError::ReloadBeforeFormat`]), is a
-    /// container image without a valid [`ImageDeclaration`]
+    /// carries no valid `commit`, uses a non-native-binary kind on macOS
+    /// ([`ManifestError::InvalidSpec`]), declares a [`ModuleSpec`] that violates
+    /// a spec rule, is a container image without a valid [`ImageDeclaration`]
     /// ([`ManifestError::MissingImageDeclaration`],
     /// [`ManifestError::InvalidImageDeclaration`]), or is any other kind and
     /// carries one ([`ManifestError::ImageOnNonImageArtifact`]). The checks run
@@ -2221,8 +2215,12 @@ mod tests {
     /// The unmarked fixture manifest's serialized form, recorded by running
     /// `serde_json::to_string` over [`fixed_manifest`]'s input on the base
     /// commit before the release-build field existed. It pins the bytes an
-    /// unmarked manifest had then, independently of the serializer under test.
-    const UNMARKED_FIXED_JSON: &str = r#"{"format_version":9,"pinset":"656add7928cb1eee2d46a23546c477c9447ceb2afe78734239e21a785ddb9aec","trust_set":"YSBzaWduZWQgZ2VuZXJhdGlvbiBjb250YWluZXIsIG9wYXF1ZSB0byB0aGlzIGNyYXRl","archive_members":[{"name":"bin/native","length":12}],"artifacts":[{"component":"example","version":"1.2.3","commit":"0123456789abcdef0123456789abcdef01234567","target_arch":"x86_64","kind":"native-binary","dispositions":["install"],"archive_path":"bin/native","sha256":"abababababababababababababababababababababababababababababababab"}]}"#;
+    /// unmarked manifest had then, with only the producer stamp updated,
+    /// independently of the serializer under test.
+    const UNMARKED_FIXED_JSON: &str = r#"{"format_version":10,"pinset":"656add7928cb1eee2d46a23546c477c9447ceb2afe78734239e21a785ddb9aec","trust_set":"YSBzaWduZWQgZ2VuZXJhdGlvbiBjb250YWluZXIsIG9wYXF1ZSB0byB0aGlzIGNyYXRl","archive_members":[{"name":"bin/native","length":12}],"artifacts":[{"component":"example","version":"1.2.3","commit":"0123456789abcdef0123456789abcdef01234567","target_arch":"x86_64","kind":"native-binary","dispositions":["install"],"archive_path":"bin/native","sha256":"abababababababababababababababababababababababababababababababab"}]}"#;
+
+    // Recorded Linux-only writer bytes from before the format-10 stamp.
+    const FORMAT_NINE_FIXED_JSON: &str = r#"{"format_version":9,"pinset":"656add7928cb1eee2d46a23546c477c9447ceb2afe78734239e21a785ddb9aec","trust_set":"YSBzaWduZWQgZ2VuZXJhdGlvbiBjb250YWluZXIsIG9wYXF1ZSB0byB0aGlzIGNyYXRl","archive_members":[{"name":"bin/native","length":12}],"artifacts":[{"component":"example","version":"1.2.3","commit":"0123456789abcdef0123456789abcdef01234567","target_arch":"x86_64","kind":"native-binary","dispositions":["install"],"archive_path":"bin/native","sha256":"abababababababababababababababababababababababababababababababab"}]}"#;
 
     /// A manifest built from fixed input only, with `release_build` applied
     /// before the trust set when `marked`: [`PINSET`], [`GENERATION`], one
@@ -2563,6 +2561,25 @@ mod tests {
     }
 
     #[test]
+    fn linux_writer_bytes_change_only_the_format_stamp() {
+        let json = serde_json::to_string(&fixed_manifest(false)).expect("serializes");
+        assert_eq!(
+            json,
+            FORMAT_NINE_FIXED_JSON.replacen(r#""format_version":9"#, r#""format_version":10"#, 1)
+        );
+        assert!(!json.contains("target_os"));
+        let old = PayloadManifest::parse(
+            FORMAT_NINE_FIXED_JSON.as_bytes(),
+            LEGACY_UNVERSIONED_FOOTER_VERSION,
+        )
+        .expect("format 9 still parses");
+        assert_eq!(
+            serde_json::to_string(&old).expect("serializes"),
+            FORMAT_NINE_FIXED_JSON
+        );
+    }
+
+    #[test]
     fn new_stamps_the_current_format_version() {
         let manifest = manifest_of(
             None,
@@ -2573,7 +2590,7 @@ mod tests {
             )],
         )
         .expect("manifest should be valid");
-        assert_eq!(manifest.format_version(), Some(MANIFEST_FORMAT_VERSION));
+        assert_eq!(manifest.format_version(), Some(10));
         assert_eq!(manifest.trust_set(), None);
     }
 
@@ -3989,10 +4006,7 @@ mod tests {
         declaring.spec = Some(spec);
         let manifest =
             manifest_of(None, vec![declaring]).expect("the producer accepts declared profiles");
-        assert_eq!(
-            manifest.format_version(),
-            Some(PRIVILEGE_PROFILES_FORMAT_VERSION)
-        );
+        assert_eq!(manifest.format_version(), Some(MANIFEST_FORMAT_VERSION));
         let json = serde_json::to_string(&manifest).expect("serialization should succeed");
         assert!(
             json.contains(&format!(r#""no_new_privileges":true,{PROFILES_JSON}}}"#)),
@@ -4572,7 +4586,7 @@ mod tests {
 
     #[test]
     fn a_future_format_is_refused_for_its_version_whatever_its_images_look_like() {
-        let found = MAX_MANIFEST_FORMAT_VERSION + 1;
+        let found = 11;
         let json = format!(
             r#"{{"format_version":{found},"artifacts":[{{"image":"a future shape","kind":42}}]}}"#
         );
@@ -5068,8 +5082,8 @@ mod tests {
             ));
             assert!(matches!(
                 manifest_of(None, vec![artifact]),
-                Err(ManifestError::LaunchdBeforeFormat {
-                    format_version: 9,
+                Err(ManifestError::InvalidSpec {
+                    source: ModuleSpecError::UnexpectedLaunchd,
                     ..
                 })
             ));
@@ -5358,13 +5372,14 @@ mod tests {
         }
 
         #[test]
-        fn the_format_pair_is_nine_and_ten_and_both_gates_sit_at_ten() {
-            // Readers first: the gates are readable here and not yet stamped.
+        fn the_format_pair_and_both_gates_meet_at_ten() {
+            // The readers-first rollout is complete: writers can emit both gates.
             const _: () = assert!(TARGET_OS_FORMAT_VERSION <= MAX_MANIFEST_FORMAT_VERSION);
-            const _: () = assert!(MANIFEST_FORMAT_VERSION < TARGET_OS_FORMAT_VERSION);
-            const _: () = assert!(MANIFEST_FORMAT_VERSION < CONTENT_FREE_RELOAD_FORMAT_VERSION);
+            const _: () = assert!(MANIFEST_FORMAT_VERSION == TARGET_OS_FORMAT_VERSION);
+            const _: () = assert!(MANIFEST_FORMAT_VERSION == CONTENT_FREE_RELOAD_FORMAT_VERSION);
             assert_eq!(MAX_MANIFEST_FORMAT_VERSION, 10);
-            assert_eq!(MANIFEST_FORMAT_VERSION, 9);
+            assert_eq!(MANIFEST_FORMAT_VERSION, 10);
+            assert_eq!(MIN_MANIFEST_FORMAT_VERSION, 3);
             assert_eq!(TARGET_OS_FORMAT_VERSION, 10);
             assert_eq!(CONTENT_FREE_RELOAD_FORMAT_VERSION, 10);
         }
@@ -5469,20 +5484,30 @@ mod tests {
         }
 
         #[test]
-        fn the_producer_refuses_macos_at_the_format_it_stamps() {
-            let macos = built_for("bin/native", TargetOs::Macos, TargetArch::Aarch64);
-            let error = manifest_of(None, vec![macos]).expect_err("format 9 cannot name macos");
-            assert!(
-                matches!(
-                    error,
-                    ManifestError::TargetOsBeforeFormat {
-                        ref archive_path,
-                        target_os: TargetOs::Macos,
-                        format_version: MANIFEST_FORMAT_VERSION,
-                    } if archive_path == "bin/native"
-                ),
-                "got {error:?}"
-            );
+        fn the_producer_accepts_macos_launchd_and_none_and_round_trips() {
+            use crate::module_spec::{Arg, KeepAlive, LaunchdTemplate, RenderVar};
+
+            let mut macos = built_for("bin/native", TargetOs::Macos, TargetArch::Aarch64);
+            let mut spec = module_spec();
+            spec.unit = None;
+            spec.launchd = Some(LaunchdTemplate {
+                program_arguments: vec![Arg::Var(RenderVar::ArtifactPath)],
+                working_directory: None,
+                environment: Vec::new(),
+                keep_alive: KeepAlive::Always,
+                throttle_interval: 10,
+                exit_timeout: 30,
+                run_as: None,
+            });
+            spec.registration.reload = ReloadSpec::None;
+            macos.spec = Some(spec);
+            let manifest = manifest_of(None, vec![macos.clone()])
+                .expect("format 10 can carry macos, launchd and none");
+            assert_eq!(manifest.format_version(), Some(10));
+            let json = serde_json::to_string(&manifest).expect("serializes");
+            let restored = accepted_by_both_doors(&json);
+            assert_eq!(restored, manifest);
+            assert_eq!(only(&restored), &macos);
         }
 
         #[test]
@@ -5619,8 +5644,8 @@ mod tests {
         }
 
         #[test]
-        fn the_producer_refuses_restart_and_none_at_the_format_it_stamps() {
-            for (reload, name) in [(ReloadSpec::Restart, "restart"), (ReloadSpec::None, "none")] {
+        fn the_producer_accepts_linux_restart_and_none_and_round_trips() {
+            for reload in [ReloadSpec::Restart, ReloadSpec::None] {
                 let mut spec = module_spec();
                 spec.registration.reload = reload;
                 let mut declaring = artifact(
@@ -5629,19 +5654,13 @@ mod tests {
                     &[Disposition::Install],
                 );
                 declaring.spec = Some(spec);
-                let error =
-                    manifest_of(None, vec![declaring]).expect_err("format 9 cannot carry it");
-                assert!(
-                    matches!(
-                        error,
-                        ManifestError::ReloadBeforeFormat {
-                            reload: got,
-                            format_version: MANIFEST_FORMAT_VERSION,
-                            ..
-                        } if got == name
-                    ),
-                    "{name}: got {error:?}"
-                );
+                let manifest = manifest_of(None, vec![declaring.clone()])
+                    .expect("format 10 can carry either reload");
+                assert_eq!(manifest.format_version(), Some(10));
+                let json = serde_json::to_string(&manifest).expect("serializes");
+                let restored = accepted_by_both_doors(&json);
+                assert_eq!(restored, manifest);
+                assert_eq!(only(&restored), &declaring);
             }
         }
 

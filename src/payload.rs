@@ -1558,8 +1558,8 @@ pub(crate) fn derive_manifest(
             version: input.version.clone(),
             commit: Some(input.commit.clone()),
             target_arch: input.target_arch,
-            // Writers stamp a format that cannot name another operating
-            // system, so the producer writes Linux artifacts only.
+            // ArtifactInput describes Linux artifacts; the manifest constructor
+            // also supports other operating systems.
             target_os: TargetOs::Linux,
             kind: input.kind,
             dispositions: input.dispositions.clone(),
@@ -5653,6 +5653,42 @@ mod tests {
     }
 
     #[test]
+    fn rewrap_preserves_format_nine_manifest_and_signatures_byte_for_byte() {
+        let bytes = b"payload bytes";
+        let json = String::from_utf8(manifest_json(&[("bin/app", bytes)]))
+            .expect("manifest JSON is UTF-8")
+            .replacen(r#""format_version":10"#, r#""format_version":9"#, 1);
+        let archive = zstd_tar(&[Member::File {
+            path: "bin/app",
+            bytes,
+        }]);
+        let footer = valid_footer(BASE.len(), json.as_bytes(), &archive);
+        let unsigned = assemble(BASE, json.as_bytes(), &archive, &footer);
+        let signed = signed_fixture(json.as_bytes(), &archive);
+        let new_base = b"a different base";
+
+        for source in [unsigned, signed] {
+            let (source_footer, source_end) = probe_footer(&source);
+            let mut rewrapped = Vec::new();
+            rewrap_trailer(Cursor::new(&source), Cursor::new(new_base), &mut rewrapped)
+                .expect("format 9 rewraps");
+            let (_, rewrapped_end) = probe_footer(&rewrapped);
+            let source_start =
+                usize::try_from(source_footer.manifest_offset).expect("fixture offset fits usize");
+            assert_eq!(
+                source.get(source_start..source_end),
+                rewrapped.get(new_base.len()..rewrapped_end),
+                "the manifest, archive and all envelope blocks are copied verbatim"
+            );
+            assert_eq!(trailer_parts(&rewrapped).1, json.as_bytes());
+            let payload = open(Cursor::new(rewrapped))
+                .expect("the rewrapped container opens")
+                .expect("the trailer is present");
+            assert_eq!(payload.manifest().format_version(), Some(9));
+        }
+    }
+
+    #[test]
     fn a_rewrapped_container_copies_the_manifest_block_verbatim() {
         // A graft leaves the archive block untouched, so the member list needs
         // no recomputation: the rewrapped manifest block must be byte-identical
@@ -6047,6 +6083,7 @@ mod tests {
         let manifest = package
             .get(manifest_start..manifest_end)
             .expect("the manifest range is in the package");
+        assert!(manifest.starts_with(br#"{"format_version":10,"#));
         assert_eq!(captured.into_inner(), Some(manifest.to_vec()));
         assert_eq!(footer.manifest_offset, 0);
         assert_eq!(

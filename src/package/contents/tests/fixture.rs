@@ -327,9 +327,9 @@ pub(crate) fn launchd_spec(component: &str) -> ModuleSpec {
 }
 
 /// `arts`' manifest as JSON at `format_version` 10, each artifact naming the
-/// operating system its [`Art`] is built for and carrying its spec: the
-/// producer still stamps 9, which can name neither macOS nor a launchd
-/// template, so the document is rewritten rather than built.
+/// operating system its [`Art`] is built for and carrying its spec. The JSON
+/// editing keeps this reader fixture independent of the producer's stamp and
+/// permits invalid specs for rejection tests.
 pub(crate) fn format_ten_manifest_bytes(arts: &[Art]) -> Vec<u8> {
     let linux: Vec<Art> = arts
         .iter()
