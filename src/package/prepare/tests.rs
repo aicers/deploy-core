@@ -10,8 +10,8 @@ use super::super::contents::tests::fixture::{
     Art, COMMIT, COMPONENT, NAMESPACE, Signer, VERSION, plain_request,
 };
 use super::super::prepare_fixture::{
-    Dir, Prepared, Ready, container, entries, inputs, limits, prepare, prepare_with, read_all,
-    request, six_images, verify,
+    Dir, MACOS, Prepared, Ready, container, entries, input_for, inputs, limits, macos_inputs,
+    prepare, prepare_macos, prepare_with, read_all, request, six_images, verify,
 };
 use super::super::source::seam::{self as source_seam, Op, Seam as SourceSeam};
 use super::super::{PublicationOperation, VerifiedImages};
@@ -313,20 +313,44 @@ fn a_prepared_package_is_send_and_sync_and_debugs_only_its_binding() {
 // Content refusals
 // ---------------------------------------------------------------------------
 
-/// Prepares `arts` under `request` for `arch`, and verifies the container of
+/// Prepares `arts` under `request` for `target`, and verifies the container of
 /// the same content — prepared under the fixture's own request — under the
 /// same `request`, returning both refusals.
 fn both_refuse(
     arts: &[Art],
     request: &VerifyRequest,
-    arch: TargetArch,
+    target: TargetPlatform,
 ) -> (PackageWriteError, ContentError) {
     let signer = Signer::new();
     let manifest = super::super::contents::tests::fixture::manifest_bytes(arts);
     let archive = super::super::contents::tests::fixture::archive(arts);
     let bytes = signer.container(&manifest, &archive);
-    let expected = verify(&bytes, &signer.trust(), request, arch).expect_err("verify refuses");
-    let error = prepare_with(arts, request, arch, &ContentLimits::default()).err();
+    let staging = Dir::new();
+    let expected = match target.os {
+        TargetOs::Linux => verify(&bytes, &signer.trust(), request, target.arch),
+        TargetOs::Macos => super::super::verify_contents_for_target(
+            Cursor::new(bytes),
+            &signer.trust(),
+            request,
+            target,
+            &ContentLimits::default(),
+            staging.path(),
+        ),
+    }
+    .expect_err("verify refuses");
+    let sources = Dir::new();
+    let inputs = inputs(&sources, arts);
+    let error = prepare_package(
+        &inputs,
+        None,
+        None,
+        request,
+        target,
+        &ContentLimits::default(),
+        staging.path(),
+    )
+    .expect_err("prepare refuses");
+    assert_eq!(staging.entries(), [] as [String; 0]);
     (error, expected)
 }
 
@@ -346,7 +370,8 @@ fn a_wrong_build_or_namespace_is_the_verifiers_verdict() {
     ];
     for request in requests {
         let request = request.expect("a request");
-        let (error, expected) = both_refuse(&arts, &request, TargetArch::X86_64);
+        let (error, expected) =
+            both_refuse(&arts, &request, TargetPlatform::linux(TargetArch::X86_64));
         same_content_verdict(&error, &expected);
     }
 }
@@ -354,7 +379,11 @@ fn a_wrong_build_or_namespace_is_the_verifiers_verdict() {
 #[test]
 fn an_architecture_mismatch_is_the_verifiers_verdict() {
     let arts = super::super::contents::tests::fixture::mixed();
-    let (error, expected) = both_refuse(&arts, &request(), TargetArch::Aarch64);
+    let (error, expected) = both_refuse(
+        &arts,
+        &request(),
+        TargetPlatform::linux(TargetArch::Aarch64),
+    );
     assert!(matches!(
         expected,
         ContentError::ArchitectureMismatch { .. }
@@ -368,7 +397,8 @@ fn an_invalid_declaration_is_the_verifiers_verdict() {
     if let Some(image) = arts[0].image.as_mut() {
         image.platform.architecture = crate::image::ImageArchitecture::Arm64;
     }
-    let (error, expected) = both_refuse(&arts, &request(), TargetArch::X86_64);
+    let (error, expected) =
+        both_refuse(&arts, &request(), TargetPlatform::linux(TargetArch::X86_64));
     assert!(matches!(
         expected,
         ContentError::Verify(VerifyError::Image(_))
@@ -396,7 +426,8 @@ fn an_undeclared_image_is_a_payload_refusal() {
 fn a_placeholder_image_archive_is_the_verifiers_verdict() {
     let mut arts = super::super::contents::tests::fixture::mixed();
     arts[0].bytes = b"placeholder image bytes".to_vec();
-    let (error, expected) = both_refuse(&arts, &request(), TargetArch::X86_64);
+    let (error, expected) =
+        both_refuse(&arts, &request(), TargetPlatform::linux(TargetArch::X86_64));
     assert!(matches!(
         expected,
         ContentError::Verify(VerifyError::Image(_))
@@ -462,6 +493,7 @@ fn the_checked_in_placeholder_images_are_the_verifiers_verdict() {
             version: member.artifact.version.clone(),
             commit: member.artifact.commit.clone().expect("a commit"),
             target_arch: member.artifact.target_arch,
+            target_os: TargetOs::Linux,
             kind: member.artifact.kind,
             dispositions: member.artifact.dispositions.clone(),
             archive_path: member.artifact.archive_path.clone(),
@@ -476,7 +508,7 @@ fn the_checked_in_placeholder_images_are_the_verifiers_verdict() {
         None,
         None,
         &request,
-        arch,
+        TargetPlatform::linux(arch),
         &ContentLimits::default(),
         staging.path(),
     )
@@ -495,7 +527,8 @@ fn a_builder_archive_with_other_tags_is_the_verifiers_verdict() {
         b"db layer",
     );
     arts[0].bytes = other.bytes;
-    let (error, expected) = both_refuse(&arts, &request(), TargetArch::X86_64);
+    let (error, expected) =
+        both_refuse(&arts, &request(), TargetPlatform::linux(TargetArch::X86_64));
     assert!(matches!(
         expected,
         ContentError::Verify(VerifyError::Image(_))
@@ -509,10 +542,10 @@ fn a_statement_verdict_wins_over_an_image_fault() {
     arts[0].bytes = b"placeholder image bytes".to_vec();
     let other = VerifyRequest::for_namespaced_package(COMPONENT, VERSION, COMMIT, "other-product")
         .expect("a request");
-    let (error, expected) = both_refuse(&arts, &other, TargetArch::X86_64);
+    let (error, expected) = both_refuse(&arts, &other, TargetPlatform::linux(TargetArch::X86_64));
     same_content_verdict(&error, &expected);
     let clean = super::super::contents::tests::fixture::mixed();
-    let (_, statement) = both_refuse(&clean, &other, TargetArch::X86_64);
+    let (_, statement) = both_refuse(&clean, &other, TargetPlatform::linux(TargetArch::X86_64));
     same_content_verdict(&error, &statement);
 }
 
@@ -541,7 +574,7 @@ fn too_many_members_are_refused_before_any_source_is_opened() {
         None,
         None,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &limits(LimitResource::OuterMembers, 1),
         staging.path(),
     )
@@ -581,7 +614,7 @@ fn a_missing_first_source_is_named_before_an_oversize_second() {
         None,
         None,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &limits(LimitResource::OuterUncompressedTotal, 10),
         staging.path(),
     )
@@ -825,7 +858,7 @@ fn a_source_rewritten_mid_copy_is_declared_as_copied() {
         None,
         None,
         &plain_request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &limits(LimitResource::CopyBuffer, 16),
         staging.path(),
     );
@@ -971,7 +1004,7 @@ fn an_unsafe_staging_parent_is_refused_with_its_kind() {
         None,
         None,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         &link,
     )
@@ -1262,4 +1295,236 @@ fn a_refusal_after_the_archive_releases_everything() {
         error,
         PackageWriteError::Content(ContentError::Verify(VerifyError::Image(_)))
     ));
+}
+
+#[test]
+fn a_macos_aarch64_package_prepares_for_its_target() {
+    let ready = prepare_macos();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(ready.package.manifest_bytes()).unwrap();
+    assert_eq!(manifest["format_version"], 10);
+    assert_eq!(manifest["artifacts"][0]["target_os"], "macos");
+    assert_eq!(manifest["artifacts"][0]["target_arch"], "aarch64");
+    assert_eq!(ready.package.binding().target_arch(), TargetArch::Aarch64);
+    let record: serde_json::Value =
+        serde_json::from_slice(&ready.package.binding().to_record_bytes()).unwrap();
+    assert_eq!(record["schema"], 1);
+    assert_eq!(record.as_object().unwrap().len(), 11);
+    assert!(record.get("target_os").is_none());
+}
+
+#[test]
+fn a_macos_release_build_carries_the_mark() {
+    let ready = prepare_macos();
+    let staging = Dir::new();
+    for release_build in [false, true] {
+        let prepared = prepare_package_with_release_build(
+            &ready.inputs,
+            None,
+            None,
+            &request(),
+            MACOS,
+            &ContentLimits::default(),
+            staging.path(),
+            release_build,
+        )
+        .expect("prepares");
+        let manifest = PayloadManifest::parse(prepared.manifest_bytes(), FORMAT_VERSION).unwrap();
+        assert_eq!(manifest.is_release_build(), release_build);
+        if !release_build {
+            assert_eq!(prepared.manifest_bytes(), ready.package.manifest_bytes());
+        }
+    }
+}
+
+#[test]
+fn a_linux_target_writes_no_target_os_key() {
+    for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+        let ready = prepare_with(
+            &[Art::native("bin/tool", b"native").on(arch)],
+            &request(),
+            arch,
+            &ContentLimits::default(),
+        )
+        .ok();
+        assert!(!String::from_utf8_lossy(ready.package.manifest_bytes()).contains("target_os"));
+    }
+}
+
+#[test]
+fn macos_x86_64_is_refused_before_any_source_is_opened() {
+    let sources = Dir::new();
+    let staging = sources.path().join("missing-staging");
+    let input = input_for(
+        &Art::native("bin/tool", b""),
+        sources.path().join("missing-source"),
+    );
+    let target = TargetPlatform {
+        os: TargetOs::Macos,
+        arch: TargetArch::X86_64,
+    };
+    let limits = limits(LimitResource::OuterMembers, 1);
+    // Even the input-count check must follow the unsupported-target check.
+    let inputs = [input.clone(), input];
+    let sign_called = std::cell::Cell::new(false);
+    let signer = Signer::new();
+    let results = [
+        prepare_package(&inputs, None, None, &request(), target, &limits, &staging).map(|_| ()),
+        prepare_package_with_release_build(
+            &inputs,
+            None,
+            None,
+            &request(),
+            target,
+            &limits,
+            &staging,
+            true,
+        )
+        .map(|_| ()),
+        super::super::prepare_sign_finalize(
+            &inputs,
+            None,
+            None,
+            &request(),
+            target,
+            &limits,
+            &staging,
+            &signer.trust(),
+            |_| {
+                sign_called.set(true);
+                panic!("an unsupported target must never sign")
+            },
+        )
+        .map(|_| ()),
+    ];
+    for result in results {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, PackageWriteError::UnsupportedTarget { target: actual } if actual == target)
+        );
+        assert_eq!(
+            error.to_string(),
+            "the package writer does not support macos/x86_64"
+        );
+    }
+    assert!(!sign_called.get());
+    assert_eq!(sources.entries(), [] as [String; 0]);
+}
+
+#[test]
+fn a_target_mismatch_is_the_verifiers_verdict() {
+    let linux = Art::native("bin/linux", b"linux").on(TargetArch::Aarch64);
+    let macos = Art::native("bin/macos", b"macos")
+        .on(TargetArch::Aarch64)
+        .on_os(TargetOs::Macos);
+    for (arts, target, actual) in [
+        (
+            vec![macos.clone()],
+            TargetPlatform::linux(TargetArch::Aarch64),
+            MACOS,
+        ),
+        (
+            vec![linux.clone()],
+            MACOS,
+            TargetPlatform::linux(TargetArch::Aarch64),
+        ),
+        (
+            vec![linux.clone(), macos.clone()],
+            TargetPlatform::linux(TargetArch::Aarch64),
+            MACOS,
+        ),
+        (
+            vec![linux, macos],
+            MACOS,
+            TargetPlatform::linux(TargetArch::Aarch64),
+        ),
+        (
+            vec![Art::native("bin/intel", b"intel")],
+            MACOS,
+            TargetPlatform::linux(TargetArch::X86_64),
+        ),
+        (
+            vec![Art::native("bin/intel-macos", b"intel").on_os(TargetOs::Macos)],
+            MACOS,
+            TargetPlatform {
+                os: TargetOs::Macos,
+                arch: TargetArch::X86_64,
+            },
+        ),
+    ] {
+        let (error, expected) = both_refuse(&arts, &request(), target);
+        assert!(
+            matches!(expected, ContentError::TargetMismatch { expected, actual: found, .. }
+            if expected == target && found == actual),
+            "{expected:?}"
+        );
+        same_content_verdict(&error, &expected);
+    }
+}
+
+#[test]
+fn macos_inputs_the_manifest_refuses_are_payload_refusals() {
+    use crate::manifest::{ArtifactKind, ManifestError};
+    use crate::module_spec::{Arg, ModuleSpecError, RestartPolicy, SystemdTarget, UnitTemplate};
+
+    let sources = Dir::new();
+    let staging = Dir::new();
+    for kind in [ArtifactKind::ContainerImage, ArtifactKind::NativeBinary] {
+        let mut inputs = macos_inputs(&sources);
+        let input = inputs.first_mut().unwrap();
+        input.kind = kind;
+        if kind == ArtifactKind::NativeBinary {
+            let spec = input.spec.as_mut().unwrap();
+            spec.launchd = None;
+            spec.unit = Some(UnitTemplate {
+                description: "Example service".into(),
+                after: vec![SystemdTarget::NetworkOnline],
+                wants: vec![],
+                wanted_by: vec![SystemdTarget::MultiUser],
+                exec_start: vec![Arg::Var(crate::module_spec::RenderVar::ArtifactPath)],
+                exec_reload: None,
+                working_directory: None,
+                environment: vec![],
+                restart: RestartPolicy::Always,
+                restart_sec: 5,
+                limit_nofile: None,
+                run_as: None,
+                supplementary_groups: vec![],
+                protect_home: true,
+                private_tmp: true,
+                no_new_privileges: true,
+                privilege_profiles: vec![],
+            });
+        }
+        let expected = if kind == ArtifactKind::ContainerImage {
+            ModuleSpecError::UnsupportedKindOnMacos(kind)
+        } else {
+            ModuleSpecError::UnexpectedUnit(kind)
+        };
+        let members = inputs
+            .iter()
+            .map(|input| (input, "a".repeat(64), 17))
+            .collect::<Vec<_>>();
+        let manifest_error = derive_manifest(None, None, &members).unwrap_err();
+        assert!(
+            matches!(&manifest_error, PayloadError::InvalidManifest(ManifestError::InvalidSpec { source, .. }) if format!("{source:?}") == format!("{expected:?}"))
+        );
+        let error = prepare_package(
+            &inputs,
+            None,
+            None,
+            &request(),
+            MACOS,
+            &ContentLimits::default(),
+            staging.path(),
+        )
+        .unwrap_err();
+        match error {
+            PackageWriteError::Payload(actual) => {
+                assert_eq!(format!("{actual:?}"), format!("{manifest_error:?}"));
+            }
+            other => panic!("expected a manifest refusal, got {other:?}"),
+        }
+        assert_eq!(staging.entries(), [] as [String; 0]);
+    }
 }

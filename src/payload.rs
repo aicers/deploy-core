@@ -585,6 +585,8 @@ pub struct ArtifactInput {
     pub commit: String,
     /// Architecture the artifact is built for.
     pub target_arch: TargetArch,
+    /// Operating system the artifact is built for.
+    pub target_os: TargetOs,
     /// Kind of artifact.
     pub kind: ArtifactKind,
     /// One or more dispositions; the empty set is rejected.
@@ -595,9 +597,9 @@ pub struct ArtifactInput {
     /// derived from this input.
     ///
     /// `None` for an artifact whose package declares nothing, which is every
-    /// artifact shipping today. When present it is validated by
-    /// [`validate`](crate::module_spec::validate) as the manifest is assembled,
-    /// so a producer cannot write a spec a reader would refuse.
+    /// artifact shipping today. When present it is validated against `target_os`
+    /// by [`validate_for_os`](crate::module_spec::validate_for_os) as the manifest
+    /// is assembled, so a producer cannot write a spec a reader would refuse.
     pub spec: Option<ModuleSpec>,
     /// The image declaration stamped verbatim onto the manifest entry derived
     /// from this input.
@@ -1334,7 +1336,10 @@ impl<W: Write> Write for CountingWriter<W> {
 /// Returns [`PayloadError`] when a `source` file cannot be read, the derived
 /// manifest is invalid (empty dispositions, unsafe or duplicate `archive_path`,
 /// a malformed `commit`, a `spec` violating a rule
-/// [`validate`](crate::module_spec::validate) enforces, an empty `trust_set`), an
+/// [`validate_for_os`](crate::module_spec::validate_for_os) enforces for its
+/// `target_os`, a macOS artifact that is not native-binary, a macOS spec with
+/// a systemd unit, no launchd template, a reload other than `None` or a
+/// certificate group, an empty `trust_set`), an
 /// `archive_path` is longer than a `tar` header's name field
 /// ([`PayloadError::ArchivePathTooLong`], since storing it would need a
 /// name-overriding extension header the reader refuses), or serialization,
@@ -1558,9 +1563,7 @@ pub(crate) fn derive_manifest(
             version: input.version.clone(),
             commit: Some(input.commit.clone()),
             target_arch: input.target_arch,
-            // ArtifactInput describes Linux artifacts; the manifest constructor
-            // also supports other operating systems.
-            target_os: TargetOs::Linux,
+            target_os: input.target_os,
             kind: input.kind,
             dispositions: input.dispositions.clone(),
             archive_path: input.archive_path.clone(),
@@ -3263,6 +3266,7 @@ mod tests {
             version: "1.0.0".to_string(),
             commit: COMMIT.to_string(),
             target_arch: TargetArch::X86_64,
+            target_os: TargetOs::Linux,
             kind: ArtifactKind::NativeBinary,
             dispositions: dispositions(dispositions_values),
             archive_path: archive_path.to_string(),
@@ -7430,5 +7434,52 @@ mod tests {
             .expect("trailer should be present");
         assert_eq!(payload.manifest().format_version(), Some(5));
         assert_eq!(payload.manifest().artifacts()[0].image, None);
+    }
+
+    #[test]
+    fn the_trailer_writer_stamps_each_inputs_target_os() {
+        use crate::module_spec::{KeepAlive, LaunchdTemplate};
+
+        let dir = tempfile::tempdir().unwrap();
+        let linux = input(
+            dir.path(),
+            "linux",
+            "bin/linux",
+            b"linux",
+            &[Disposition::Install],
+        );
+        let mut macos = input(
+            dir.path(),
+            "macos",
+            "bin/macos",
+            b"macos",
+            &[Disposition::Install],
+        );
+        macos.target_os = TargetOs::Macos;
+        macos.target_arch = TargetArch::Aarch64;
+        let mut spec = module_spec();
+        spec.unit = None;
+        spec.launchd = Some(LaunchdTemplate {
+            program_arguments: vec![Arg::Var(RenderVar::ArtifactPath)],
+            working_directory: None,
+            environment: vec![],
+            keep_alive: KeepAlive::Always,
+            throttle_interval: 10,
+            exit_timeout: 30,
+            run_as: None,
+        });
+        spec.registration.reload = ReloadSpec::None;
+        macos.spec = Some(spec);
+        let mut bytes = Vec::new();
+        append_trailer(std::io::empty(), &mut bytes, None, None, &[linux, macos]).unwrap();
+        let container = read_package_container(Cursor::new(&bytes), &ENVELOPE_BOUNDS).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(container.raw_manifest_block()).unwrap();
+        assert_eq!(manifest["format_version"], 10);
+        assert!(manifest["artifacts"][0].get("target_os").is_none());
+        assert_eq!(manifest["artifacts"][1]["target_os"], "macos");
+        assert_eq!(manifest["artifacts"][1]["target_arch"], "aarch64");
+        let opened = open_package(Cursor::new(&bytes)).unwrap();
+        assert_eq!(opened.manifest().artifacts().len(), 2);
     }
 }

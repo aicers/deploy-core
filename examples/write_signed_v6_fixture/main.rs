@@ -21,6 +21,7 @@ use std::process::ExitCode;
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
+use deploy_core::manifest::TargetPlatform;
 use deploy_core::package::{ContentLimits, prepare_sign_finalize};
 use deploy_core::payload::{DetachedSignature, Signed, SignerError};
 use deploy_core::verify::{
@@ -76,7 +77,7 @@ fn write(dir: &Path) -> Result<(), Failure> {
         None,
         None,
         &fixture::request()?,
-        fixture::TARGET,
+        TargetPlatform::linux(fixture::TARGET),
         &ContentLimits::default(),
         &staging_parent,
         &trust,

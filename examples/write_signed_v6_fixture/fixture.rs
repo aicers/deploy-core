@@ -14,7 +14,7 @@ use deploy_core::image::{
     ImagePlatform, ImageProvenance, ProductBuildProvenance, ReferenceLifecycle, RegistryProvenance,
     canonical_runtime_alias,
 };
-use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch};
+use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch, TargetOs};
 use deploy_core::payload::ArtifactInput;
 use deploy_core::verify::VerifyRequest;
 
@@ -158,6 +158,7 @@ pub fn inputs(members: &[Member], sources: &Path) -> Result<Vec<ArtifactInput>, 
             version: VERSION.to_string(),
             commit: COMMIT.to_string(),
             target_arch: TARGET,
+            target_os: TargetOs::Linux,
             kind: member.kind,
             dispositions: BTreeSet::from([Disposition::Install]),
             archive_path: member.archive_path.to_string(),

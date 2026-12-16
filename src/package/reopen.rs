@@ -19,13 +19,13 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, Stat};
 use super::binding::{PreparationBinding, parse_record};
 use super::contents::RetentionSite;
 use super::prepare::{
-    DirectoryFault, PackageWriteError, PreparationFault, PreparationFile, PreparedPackage, limit,
-    new_scope, read_snapshot_error, retention, validate,
+    DirectoryFault, PackageWriteError, PreparationFault, PreparationFile, PreparedPackage,
+    check_target, limit, new_scope, read_snapshot_error, retention, validate,
 };
 use super::source::{RetainedIoFault, RetainedSource, SourceRole};
 use super::{BindingField, ContentError, ContentLimits, IoOperation, LimitResource, RetainedBytes};
 use crate::content::ResourceLimit;
-use crate::manifest::TargetArch;
+use crate::manifest::TargetPlatform;
 use crate::package::DirectoryTrustReason;
 use crate::retain::trusted_dir::{canonical_components, dir_flags, widen_mode};
 use crate::retain::{RetentionScope, step};
@@ -51,7 +51,9 @@ const STICKY: u32 = 0o1000;
 ///
 /// The steps run in this order, and the first failure is the result:
 ///
-/// 0. `expected_binding` is compared with `request` and `target_arch`, before
+/// Unsupported writer targets are refused first, before any other check.
+///
+/// 0. `expected_binding` is compared with `request` and `target.arch`, before
 ///    any filesystem access;
 /// 1. `directory` is reached by an `O_NOFOLLOW` walk over held handles from
 ///    `/`, and it and its parent are held to their modes;
@@ -65,7 +67,8 @@ const STICKY: u32 = 0o1000;
 /// 5. the manifest is copied, and its digest and length compared;
 /// 6. the archive is copied, and its digest and length compared;
 /// 7. the manifest is reparsed and every check [`prepare_package`] runs is
-///    run again.
+///    run again for `target`, including its operating system, which the
+///    binding fixes through the manifest digest.
 ///
 /// Neither block is regenerated, and nothing is marked signed. Files at mode
 /// 0644 owned by another user are accepted: modes are not authentication,
@@ -82,9 +85,11 @@ const STICKY: u32 = 0o1000;
 ///
 /// The first failure, in step order:
 ///
+/// - [`PackageWriteError::UnsupportedTarget`] for a target other than Linux
+///   `x86_64`, Linux aarch64 or macOS aarch64, before any other check or I/O.
 /// - [`PackageWriteError::BindingMismatch`] naming the first field, in record
 ///   order, in which `expected_binding` disagrees with `request` or
-///   `target_arch`.
+///   `target.arch`.
 /// - [`PreparationFault::UnsafeDirectory`] for a path that is not absolute
 ///   or canonical, `/`, a symbolic-link or non-directory component, a group-
 ///   or other-writable directory, or a group- or other-writable parent
@@ -116,12 +121,14 @@ pub fn reopen_prepared(
     directory: &Path,
     expected_binding: &PreparationBinding,
     request: &VerifyRequest,
-    target_arch: TargetArch,
+    target: TargetPlatform,
     limits: &ContentLimits,
     staging_parent: &Path,
 ) -> Result<PreparedPackage, PackageWriteError> {
+    check_target(target)?;
+
     // 0. The request, before any filesystem access.
-    if let Some(field) = expected_binding.request_difference(request, target_arch) {
+    if let Some(field) = expected_binding.request_difference(request, target.arch) {
         return Err(PackageWriteError::BindingMismatch { field });
     }
 
@@ -165,7 +172,7 @@ pub fn reopen_prepared(
     )?;
 
     // 7. Revalidate.
-    validate(&manifest, &archive, request, target_arch, limits, &scope)?;
+    validate(&manifest, &archive, request, target, limits, &scope)?;
 
     // 8. A new handle.
     Ok(PreparedPackage::new(

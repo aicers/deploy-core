@@ -12,6 +12,7 @@ use super::super::prepare_fixture::{
 use super::super::source::seam::{self as source_seam, Op, Seam as SourceSeam};
 use super::super::{PreparedPackage, RecordFault};
 use super::*;
+use crate::manifest::{TargetArch, TargetPlatform};
 use crate::retain::fault::{self, Seam, Step};
 use crate::verify::Statement;
 use crate::verify::statement_order::recorded;
@@ -118,7 +119,14 @@ fn reopen_at(
     limits: &ContentLimits,
 ) -> Reopened {
     let staging = Dir::new();
-    let result = reopen_prepared(dir, binding, request, arch, limits, staging.path());
+    let result = reopen_prepared(
+        dir,
+        binding,
+        request,
+        TargetPlatform::linux(arch),
+        limits,
+        staging.path(),
+    );
     Reopened { result, staging }
 }
 
@@ -304,7 +312,7 @@ fn child_reopens_a_persisted_preparation() {
         Path::new(&dir),
         &binding,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         Path::new(&staging),
     )
@@ -1118,4 +1126,64 @@ fn content_matching_its_binding_is_still_revalidated() {
         "{error:?}"
     );
     assert_eq!(entries(&dir), [ARCHIVE, MANIFEST, RECORD]);
+}
+
+#[test]
+fn a_persisted_macos_preparation_reopens_for_its_target() {
+    use super::super::prepare_fixture::{MACOS, prepare_macos};
+    use crate::manifest::TargetOs;
+
+    let ready = prepare_macos();
+    let out = Dir::new();
+    let directory = out.path().join("prepared");
+    let manifest = ready.package.manifest_bytes().to_vec();
+    let saved = ready.package.binding().to_record_bytes();
+    ready.package.persist(&directory).expect("persisted");
+    drop(ready);
+    let binding = PreparationBinding::from_record_bytes(&saved).unwrap();
+    let staging = Dir::new();
+    let reopened = reopen_prepared(
+        &directory,
+        &binding,
+        &request(),
+        MACOS,
+        &ContentLimits::default(),
+        staging.path(),
+    )
+    .expect("reopened for macOS");
+    assert_eq!(reopened.manifest_bytes(), manifest);
+    drop(reopened);
+    let linux = TargetPlatform::linux(TargetArch::Aarch64);
+    let error = reopen_prepared(
+        &directory,
+        &binding,
+        &request(),
+        linux,
+        &ContentLimits::default(),
+        staging.path(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PackageWriteError::Content(ContentError::TargetMismatch {
+        expected, actual, ..
+    }) if expected == linux && actual == MACOS),
+        "{error:?}"
+    );
+    let target = TargetPlatform {
+        os: TargetOs::Macos,
+        arch: TargetArch::X86_64,
+    };
+    let error = reopen_prepared(
+        &out.path().join("absent"),
+        &binding,
+        &request(),
+        target,
+        &ContentLimits::default(),
+        &staging.path().join("absent"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PackageWriteError::UnsupportedTarget { target: actual } if actual == target)
+    );
+    assert_eq!(staging.entries(), [] as [String; 0]);
 }
