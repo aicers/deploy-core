@@ -67,6 +67,8 @@ Product-neutral deploy primitives shared by an installer and an on-host root age
   blocks and the binding record as a new three-file directory, and
   `reopen_prepared` turns one back into a package only against an
   independently saved binding, after fresh copies and full revalidation.
+  Preparation, reopening and finalization take a target platform and write
+  and check packages for Linux x86_64, Linux aarch64 and macOS aarch64.
   Detached finalization closes the loop without holding a key:
   `finalize_package` holds a prepared package to the caller's saved binding,
   rehashes both blocks, assembles the signed container from exactly those

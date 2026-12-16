@@ -98,14 +98,14 @@
 //! sees only the raw manifest block. [`prepare_package`] copies every input
 //! once into private retained storage and builds exactly one raw manifest
 //! block and one compressed archive block from those copies, then checks them
-//! with the same unsigned-content core [`verify_contents`] runs and the
-//! statement checks that need no trust set. The [`PreparedPackage`] it
+//! for the requested target platform with the same unsigned-content core
+//! [`verify_contents`] runs and the statement checks that need no trust set. The [`PreparedPackage`] it
 //! returns is **unsigned and untrusted for installation**: no signature,
 //! trust floor, withdrawal or epoch has been decided, and its existence
 //! promises nothing about whether a signer or a trust set will accept it.
 //!
 //! Its [`PreparationBinding`] — the blocks' digests and lengths, the requested
-//! build, architecture, namespace and trust epoch — is data a caller
+//! build, target architecture, namespace and trust epoch — is data a caller
 //! correlates signing requests with, never a capability.
 //! [`PreparedPackage::persist`] writes the blocks and the binding's record as
 //! a new three-file directory, and [`reopen_prepared`] turns one back into a
@@ -127,7 +127,7 @@
 //! both blocks, assembles the signed standalone container from exactly those
 //! bytes — never reserializing or recompressing anything — and runs the full
 //! [`verify_contents`] pipeline over it under the trust, request and
-//! architecture the caller supplies. It holds no key. The
+//! target platform the caller supplies. It holds no key. The
 //! [`FinalizedPackage`] it returns is what direct installation and store
 //! publication both consume, and [`FinalizedPackage::publish`] writes it
 //! without clobbering. [`prepare_sign_finalize`] composes preparation, one

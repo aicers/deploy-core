@@ -17,7 +17,7 @@ use super::{
     append_version_1_trailer, append_version_2_trailer, open, read_package_container,
     rewrap_trailer, write_archive_block,
 };
-use crate::manifest::{ArtifactKind, Disposition, TargetArch};
+use crate::manifest::{ArtifactKind, Disposition, TargetArch, TargetOs};
 use crate::verify::ENVELOPE_BOUNDS;
 
 const BASE: &[u8] = b"#!/bin/false\nnot a real executable, just a base binary\n";
@@ -45,6 +45,7 @@ fn input(dir: &Path) -> ArtifactInput {
         version: "1.0.0".to_string(),
         commit: COMMIT.to_string(),
         target_arch: TargetArch::X86_64,
+        target_os: TargetOs::Linux,
         kind: ArtifactKind::NativeBinary,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: MEMBER.to_string(),

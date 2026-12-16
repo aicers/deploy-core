@@ -39,17 +39,17 @@ const FIELDS: [(BindingField, &str); 11] = [
 
 /// What binds a prepared package to the request it was prepared for: the
 /// record schema, the raw manifest's and compressed archive block's digests
-/// and lengths, the requested build, the target architecture, and the
-/// namespace and trust-epoch context.
+/// and lengths, the requested build, the requested target's architecture,
+/// and the namespace and trust-epoch context. The operating system is bound
+/// through the manifest digest.
 ///
 /// It is **data to match against, never a capability**. A copy says nothing
 /// about who produced it and authorizes nothing: [`reopen_prepared`] takes the
 /// caller's own saved binding as the expectation, and the record persisted
 /// next to a preparation is only compared with it. Every value comes from the
-/// manifest bytes, the archive bytes, the
-/// [`VerifyRequest`] or the requested
-/// architecture; nothing is inferred from a path or the host, and no path,
-/// executable, signature, trust root or source name is held.
+/// manifest bytes, the archive bytes, the [`VerifyRequest`] or the requested
+/// target's architecture; nothing is inferred from a path or the host, and
+/// no path, executable, signature, trust root or source name is held.
 ///
 /// It is obtained only from [`PreparationBinding::from_record_bytes`] or from
 /// a prepared or reopened package:
@@ -220,7 +220,9 @@ impl PreparationBinding {
         &self.commit
     }
 
-    /// Returns the requested target architecture.
+    /// Returns the requested target's architecture.
+    ///
+    /// The operating system is bound through the manifest digest.
     #[must_use]
     pub fn target_arch(&self) -> TargetArch {
         self.target_arch

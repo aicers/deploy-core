@@ -20,7 +20,7 @@ use super::{
     BindingField, ContentError, ContentLimits, IoOperation, LimitResource, PublicationError,
     RecordFault, RetainedBytes,
 };
-use crate::manifest::{PayloadManifest, TargetArch};
+use crate::manifest::{PayloadManifest, TargetArch, TargetOs, TargetPlatform};
 use crate::payload::{
     ArtifactInput, ED25519_SIGNATURE_LEN, FOOTER_SIZE, FORMAT_VERSION, KEY_ID_HEX_LEN,
     ML_DSA_87_SIGNATURE_LEN, MemberLength, MemberLengthFault, PayloadError, SignerError,
@@ -32,19 +32,45 @@ use crate::verify::{VerifyRequest, check_statements, map_manifest_error};
 #[cfg(test)]
 mod tests;
 
+/// The platforms the package writer supports.
+const SUPPORTED_TARGETS: [TargetPlatform; 3] = [
+    TargetPlatform {
+        os: TargetOs::Linux,
+        arch: TargetArch::X86_64,
+    },
+    TargetPlatform {
+        os: TargetOs::Linux,
+        arch: TargetArch::Aarch64,
+    },
+    TargetPlatform {
+        os: TargetOs::Macos,
+        arch: TargetArch::Aarch64,
+    },
+];
+
 /// Bytes a finalized standalone package adds around the manifest and the
 /// archive block: the Ed25519 signature and its key ID, the ML-DSA-87
 /// signature and its key ID, and the current footer — 4,924 in all.
 const ENVELOPE_OVERHEAD: usize =
     ED25519_SIGNATURE_LEN + KEY_ID_HEX_LEN + ML_DSA_87_SIGNATURE_LEN + KEY_ID_HEX_LEN + FOOTER_SIZE;
 
+/// Refuses unsupported writer targets before any other work.
+pub(super) fn check_target(target: TargetPlatform) -> Result<(), PackageWriteError> {
+    if SUPPORTED_TARGETS.contains(&target) {
+        Ok(())
+    } else {
+        Err(PackageWriteError::UnsupportedTarget { target })
+    }
+}
+
 /// Prepares an **unsigned** standalone package from `inputs`: exactly one raw
 /// manifest block (M) and one compressed archive block (A), validated against
-/// each other and against `request` and `target_arch`, ready for a signing
+/// each other and against `request` and `target`, ready for a signing
 /// step that sees only M.
 ///
 /// The steps run in this order, and the first failure is the result:
 ///
+/// 0. **target** — unsupported writer targets are refused before any I/O;
 /// 1. **stage** — every `input.source` is opened once, in input order, and
 ///    copied into private retained storage under `staging_parent`; its length
 ///    and SHA-256 are those of the copy, and no source path is opened again;
@@ -60,8 +86,8 @@ const ENVELOPE_OVERHEAD: usize =
 /// 4. **validation** — M is reparsed and run through the statement checks
 ///    that need no trust set (completeness, safe identifiers, the exact
 ///    target, and the image-declaration passes) and then through the same
-///    content checks [`verify_contents`](super::verify_contents) runs: the
-///    architecture, legacy images, the full outer walk and every nested image;
+///    content checks the verifiers run: the target, legacy images, the full
+///    outer walk and every nested image;
 /// 5. **binding** — the [`PreparationBinding`] is built, and refused when its
 ///    record would be longer than `PreparationRecord`, so every prepared
 ///    package can be persisted and reopened under the same limits.
@@ -83,6 +109,8 @@ const ENVELOPE_OVERHEAD: usize =
 ///
 /// The first failure, in step order:
 ///
+/// - [`PackageWriteError::UnsupportedTarget`] for a target other than Linux
+///   `x86_64`, Linux aarch64 or macOS aarch64, before any other check or I/O.
 /// - [`ContentError::LimitExceeded`] naming `OuterMembers` for more inputs
 ///   than that, before any source is opened.
 /// - [`ContentError::Io`] with [`IoOperation::InspectStagingParent`] or
@@ -102,9 +130,11 @@ const ENVELOPE_OVERHEAD: usize =
 /// - [`PackageWriteError::Payload`] carrying
 ///   [`PayloadError::ArchivePathTooLong`] for an archive path a `tar` header
 ///   cannot hold.
-/// - [`ContentError::Verify`] or [`ContentError::ArchitectureMismatch`], the
-///   verdict [`verify_contents`](super::verify_contents) gives the same
-///   content, image-archive faults included.
+/// - [`ContentError::Verify`], [`ContentError::ArchitectureMismatch`] or
+///   [`ContentError::TargetMismatch`], the verdict
+///   [`verify_contents`](super::verify_contents) gives the same content for a
+///   Linux target, or [`verify_contents_for_target`](super::verify_contents_for_target)
+///   for a macOS target, image-archive faults included.
 /// - [`ContentError::LimitExceeded`] naming `PreparationRecord` for a binding
 ///   whose record would be too long.
 /// - [`ContentError::LimitExceeded`] naming `RetainedDisk` whenever a
@@ -116,16 +146,17 @@ pub fn prepare_package(
     pinset: Option<&str>,
     trust_set_bytes: Option<&[u8]>,
     request: &VerifyRequest,
-    target_arch: TargetArch,
+    target: TargetPlatform,
     limits: &ContentLimits,
     staging_parent: &Path,
 ) -> Result<PreparedPackage, PackageWriteError> {
+    check_target(target)?;
     prepare_package_with_release_build(
         inputs,
         pinset,
         trust_set_bytes,
         request,
-        target_arch,
+        target,
         limits,
         staging_parent,
         false,
@@ -145,7 +176,8 @@ pub fn prepare_package(
 ///
 /// # Errors
 ///
-/// Whatever [`prepare_package`] returns for the same inputs, in the same
+/// [`PackageWriteError::UnsupportedTarget`] first for an unsupported `target`,
+/// then whatever [`prepare_package`] returns for the same inputs, in the same
 /// order; a marked M is longer by the key, so the `RawManifest` and `Package`
 /// limits apply to it as to any other manifest.
 // `prepare_package`'s seven parameters plus the producer's release-build
@@ -157,11 +189,12 @@ pub fn prepare_package_with_release_build(
     pinset: Option<&str>,
     trust_set_bytes: Option<&[u8]>,
     request: &VerifyRequest,
-    target_arch: TargetArch,
+    target: TargetPlatform,
     limits: &ContentLimits,
     staging_parent: &Path,
     release_build: bool,
 ) -> Result<PreparedPackage, PackageWriteError> {
+    check_target(target)?;
     // 1. Stage the inputs.
     let members = limits.get(LimitResource::OuterMembers);
     if u64::try_from(inputs.len()).map_or(true, |count| count > members) {
@@ -185,10 +218,10 @@ pub fn prepare_package_with_release_build(
     drop(snapshots);
 
     // 4. Validate without a signature or a trust set.
-    validate(&manifest, &archive, request, target_arch, limits, &scope)?;
+    validate(&manifest, &archive, request, target, limits, &scope)?;
 
     // 5. Bind.
-    let binding = bind(&manifest, &archive, request, target_arch)?;
+    let binding = bind(&manifest, &archive, request, target.arch)?;
     let record_limit = limits.get(LimitResource::PreparationRecord);
     if binding.record_len() > record_limit {
         return Err(limit(LimitResource::PreparationRecord, limits));
@@ -432,7 +465,7 @@ pub(super) fn validate(
     manifest: &[u8],
     archive: &RetainedBytes,
     request: &VerifyRequest,
-    target_arch: TargetArch,
+    target: TargetPlatform,
     limits: &ContentLimits,
     scope: &RetentionScope,
 ) -> Result<(), PackageWriteError> {
@@ -441,7 +474,7 @@ pub(super) fn validate(
     })?;
     check_statements(&parsed, request, None)
         .map_err(|error| PackageWriteError::Content(ContentError::Verify(error)))?;
-    let checked = check_contents(&parsed, archive, target_arch.into(), limits, scope)
+    let checked = check_contents(&parsed, archive, target.into(), limits, scope)
         .map_err(PackageWriteError::Content)?;
     drop(checked);
     Ok(())
@@ -717,6 +750,13 @@ impl fmt::Debug for PreparedPackage {
 /// Why preparing, persisting, reopening or finalizing a package failed.
 #[derive(Debug, thiserror::Error)]
 pub enum PackageWriteError {
+    /// The requested platform is not supported by the package writer.
+    #[error("the package writer does not support {target}")]
+    UnsupportedTarget {
+        /// The unsupported operating system and architecture.
+        target: TargetPlatform,
+    },
+
     /// A content verdict, a resource limit or an I/O failure, exactly as the
     /// full-content verifier names it.
     #[error(transparent)]

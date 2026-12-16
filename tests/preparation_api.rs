@@ -6,14 +6,15 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch};
+use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch, TargetOs, TargetPlatform};
 use deploy_core::package::{
-    BindingField, ContentError, ContentLimits, DirectoryFault, IoOperation, PackageWriteError,
-    PreparationBinding, PreparationFault, PreparationFile, PreparedPackage, PublicationError,
-    RecordFault, RetainedBytes, prepare_package, reopen_prepared,
+    BindingField, ContentError, ContentLimits, DirectoryFault, FinalizedPackage, IoOperation,
+    PackageWriteError, PreparationBinding, PreparationFault, PreparationFile, PreparedPackage,
+    PublicationError, RecordFault, RetainedBytes, finalize_package, prepare_package,
+    prepare_package_with_release_build, prepare_sign_finalize, reopen_prepared,
 };
-use deploy_core::payload::{ArtifactInput, PayloadError};
-use deploy_core::verify::VerifyRequest;
+use deploy_core::payload::{ArtifactInput, PayloadError, Signed, SignerError};
+use deploy_core::verify::{TrustSet, VerifyRequest};
 
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -22,7 +23,7 @@ type Prepare = fn(
     Option<&str>,
     Option<&[u8]>,
     &VerifyRequest,
-    TargetArch,
+    TargetPlatform,
     &ContentLimits,
     &Path,
 ) -> Result<PreparedPackage, PackageWriteError>;
@@ -31,15 +32,53 @@ type Reopen = fn(
     &Path,
     &PreparationBinding,
     &VerifyRequest,
-    TargetArch,
+    TargetPlatform,
     &ContentLimits,
     &Path,
 ) -> Result<PreparedPackage, PackageWriteError>;
+
+type Finalize = fn(
+    &PreparedPackage,
+    &PreparationBinding,
+    &Signed,
+    &TrustSet,
+    &VerifyRequest,
+    TargetPlatform,
+    &ContentLimits,
+    &Path,
+) -> Result<FinalizedPackage, PackageWriteError>;
+
+type PrepareRelease = fn(
+    &[ArtifactInput],
+    Option<&str>,
+    Option<&[u8]>,
+    &VerifyRequest,
+    TargetPlatform,
+    &ContentLimits,
+    &Path,
+    bool,
+) -> Result<PreparedPackage, PackageWriteError>;
+
+type Sign = fn(&[u8]) -> Result<Signed, SignerError>;
+type Compose = fn(
+    &[ArtifactInput],
+    Option<&str>,
+    Option<&[u8]>,
+    &VerifyRequest,
+    TargetPlatform,
+    &ContentLimits,
+    &Path,
+    &TrustSet,
+    Sign,
+) -> Result<FinalizedPackage, PackageWriteError>;
 
 #[test]
 fn every_function_has_its_exact_signature() {
     let _: Prepare = prepare_package;
     let _: Reopen = reopen_prepared;
+    let _: Finalize = finalize_package;
+    let _: PrepareRelease = prepare_package_with_release_build;
+    let _: Compose = prepare_sign_finalize::<Sign>;
 
     let _: fn(&[u8]) -> Result<PreparationBinding, PackageWriteError> =
         PreparationBinding::from_record_bytes;
@@ -64,6 +103,7 @@ fn every_function_has_its_exact_signature() {
 
 fn describe_error(error: &PackageWriteError) -> String {
     match error {
+        PackageWriteError::UnsupportedTarget { target } => format!("UnsupportedTarget {target}"),
         PackageWriteError::Content(error) => describe_content(error),
         PackageWriteError::Publication(error) => describe_publication(error),
         PackageWriteError::Payload(error) => format!("Payload {}", describe_payload(error)),
@@ -286,6 +326,20 @@ fn every_error_variant_is_nameable() {
             field: BindingField::ArchiveSha256,
         },
     ];
+    let unsupported = PackageWriteError::UnsupportedTarget {
+        target: TargetPlatform {
+            os: TargetOs::Macos,
+            arch: TargetArch::X86_64,
+        },
+    };
+    assert_eq!(
+        describe_error(&unsupported),
+        "UnsupportedTarget macos/x86_64"
+    );
+    assert_eq!(
+        unsupported.to_string(),
+        "the package writer does not support macos/x86_64"
+    );
     for error in &errors {
         assert_ne!(describe_error(error), "");
         assert_ne!(error.to_string(), "");
@@ -310,6 +364,7 @@ fn a_native_package_prepares_persists_and_reopens_from_outside_the_crate() {
         version: "1.0.0".to_string(),
         commit: COMMIT.to_string(),
         target_arch: TargetArch::Aarch64,
+        target_os: TargetOs::Linux,
         kind: ArtifactKind::NativeBinary,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: "bin/tool".to_string(),
@@ -324,7 +379,7 @@ fn a_native_package_prepares_persists_and_reopens_from_outside_the_crate() {
         None,
         None,
         &request,
-        TargetArch::Aarch64,
+        TargetPlatform::linux(TargetArch::Aarch64),
         &limits,
         &staging,
     )
@@ -339,7 +394,7 @@ fn a_native_package_prepares_persists_and_reopens_from_outside_the_crate() {
         &destination,
         &expected,
         &request,
-        TargetArch::Aarch64,
+        TargetPlatform::linux(TargetArch::Aarch64),
         &limits,
         &staging,
     )
@@ -355,7 +410,7 @@ fn a_native_package_prepares_persists_and_reopens_from_outside_the_crate() {
         &destination,
         &expected,
         &request,
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &limits,
         &staging,
     )

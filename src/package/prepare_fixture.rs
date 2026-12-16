@@ -18,9 +18,14 @@ use crate::image::{
     ImageArchitecture, ImageDeclaration, ImageOs, ImageOwner, ImagePlatform, RegistryProvenance,
     canonical_runtime_alias,
 };
-use crate::manifest::{ArtifactKind, Disposition, TargetArch};
+use crate::manifest::{ArtifactKind, Disposition, TargetArch, TargetPlatform};
 use crate::payload::ArtifactInput;
 use crate::verify::{TrustSet, VerifyRequest};
+
+pub(crate) const MACOS: TargetPlatform = TargetPlatform {
+    os: crate::manifest::TargetOs::Macos,
+    arch: TargetArch::Aarch64,
+};
 
 const PINNED: &str = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const SELECTED: &str = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
@@ -84,6 +89,7 @@ pub(crate) fn input_for(art: &Art, source: PathBuf) -> ArtifactInput {
         version: art.version.clone(),
         commit: art.commit.clone(),
         target_arch: art.arch,
+        target_os: art.os,
         kind: art.kind,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: art.path.clone(),
@@ -149,7 +155,15 @@ pub(crate) fn prepare_with(
     let sources = Dir::new();
     let inputs = inputs(&sources, arts);
     let staging = Dir::new();
-    let result = prepare_package(&inputs, None, None, request, arch, limits, staging.path());
+    let result = prepare_package(
+        &inputs,
+        None,
+        None,
+        request,
+        TargetPlatform::linux(arch),
+        limits,
+        staging.path(),
+    );
     Prepared {
         result,
         sources,
@@ -259,4 +273,38 @@ pub(crate) fn six_images(arch: TargetArch) -> Vec<Art> {
         normalized_image("images/queue.tar", arch, "queue"),
         Art::native("bin/agent", b"\x7fELF agent").on(arch),
     ]
+}
+
+/// A macOS native input declaring a launchd template and no reload.
+pub(crate) fn macos_inputs(dir: &Dir) -> Vec<ArtifactInput> {
+    let art = Art::native("bin/tool", b"native executable")
+        .on(MACOS.arch)
+        .on_os(MACOS.os);
+    let mut inputs = inputs(dir, &[art]);
+    inputs.first_mut().expect("one input").spec =
+        Some(super::contents::tests::fixture::launchd_spec(COMPONENT));
+    inputs
+}
+
+/// A prepared macOS package with its sources and staging held alive.
+pub(crate) fn prepare_macos() -> Ready {
+    let sources = Dir::new();
+    let inputs = macos_inputs(&sources);
+    let staging = Dir::new();
+    let package = prepare_package(
+        &inputs,
+        None,
+        None,
+        &request(),
+        MACOS,
+        &ContentLimits::default(),
+        staging.path(),
+    )
+    .expect("the macOS package prepares");
+    Ready {
+        package,
+        sources,
+        inputs,
+        _staging: staging,
+    }
 }

@@ -187,6 +187,15 @@ impl From<TargetArch> for RequestedTarget {
     }
 }
 
+impl From<TargetPlatform> for RequestedTarget {
+    fn from(target: TargetPlatform) -> Self {
+        match target.os {
+            TargetOs::Linux => Self::LinuxArch(target.arch),
+            TargetOs::Macos => Self::Platform(target),
+        }
+    }
+}
+
 impl RequestedTarget {
     /// Returns the operating system and architecture every artifact must be
     /// built for.

@@ -12,15 +12,15 @@ use super::binding::PreparationBinding;
 use super::bounded::{Ceiling, LimitWriter};
 use super::contents::{RetentionSite, read_snapshot, verify_retained};
 use super::prepare::{
-    PackageWriteError, PreparedPackage, limit, prepare_package, retention, scope_with_budget,
-    snapshot_write_error,
+    PackageWriteError, PreparedPackage, check_target, limit, prepare_package, retention,
+    scope_with_budget, snapshot_write_error,
 };
 use super::source::{RetainedSource, SourceRole};
 use super::{
     BindingField, ContentError, ContentLimits, IoOperation, LimitResource, PublicationError,
     PublishedPackage, RetainedBytes, VerifiedContents,
 };
-use crate::manifest::TargetArch;
+use crate::manifest::TargetPlatform;
 use crate::payload::{
     ArtifactInput, PayloadError, Signed, SignerError, validate_signed, write_standalone_tail,
 };
@@ -33,8 +33,8 @@ mod tests;
 /// Finalizes a prepared package with its two detached signatures: assembles
 /// the signed standalone container from exactly the prepared manifest block
 /// (M), the prepared archive block (A), the Ed25519 and ML-DSA-87 signatures
-/// in `signed` and the current footer, and runs the full
-/// [`verify_contents`](super::verify_contents) pipeline over it.
+/// in `signed` and the current footer, and runs the full content-verification
+/// pipeline over it for `target`.
 ///
 /// This holds no key, signs nothing, and takes no source path: the container
 /// is built only from what `prepared` retained. M is never reserialized and A
@@ -44,9 +44,10 @@ mod tests;
 ///
 /// The steps run in this order, and the first failure is the result:
 ///
+/// 0. **target** — unsupported writer targets are refused before other checks;
 /// 1. **binding** — `prepared.binding()` is compared with `expected_binding`
 ///    field by field in [`BindingField`] order, then `expected_binding` with
-///    `request` and `target_arch`;
+///    `request` and `target.arch`;
 /// 2. **rehash** — the SHA-256 and length of M and of A, streamed from the
 ///    retained copy, are recomputed and compared with `expected_binding`;
 /// 3. **framing** — `signed` must be a 64-byte Ed25519 signature and a
@@ -60,9 +61,10 @@ mod tests;
 ///    footer with `manifest_offset` 0, are written into one private snapshot
 ///    bounded by `Package`;
 /// 6. **verification** — that snapshot goes through every step
-///    [`verify_contents`](super::verify_contents) runs after its own
-///    snapshot, under `trust`, `request` and `target_arch`, with each verdict
-///    and its precedence unchanged.
+///    the content verifiers run after their own snapshot, under `trust`,
+///    `request` and `target`, with each verdict and its precedence unchanged.
+///    The operating system is bound through M's digest and checked here;
+///    the binding comparison checks the target's architecture.
 ///
 /// # Signer correlation and trust
 ///
@@ -106,10 +108,12 @@ mod tests;
 ///
 /// The first failure, in step order:
 ///
+/// - [`PackageWriteError::UnsupportedTarget`] for a target other than Linux
+///   `x86_64`, Linux aarch64 or macOS aarch64, before any other check or I/O.
 /// - [`PackageWriteError::BindingMismatch`] naming the first field, in record
 ///   order, in which `prepared` disagrees with `expected_binding`, then the
 ///   first in which `expected_binding` disagrees with `request` or
-///   `target_arch`, then `ManifestSha256`, `ManifestLength`, `ArchiveSha256`
+///   `target.arch`, then `ManifestSha256`, `ManifestLength`, `ArchiveSha256`
 ///   or `ArchiveLength` for retained bytes that do not rehash to it.
 /// - [`PackageWriteError::Payload`] carrying
 ///   [`PayloadError::InvalidSignatureLength`] or [`PayloadError::InvalidKeyId`]
@@ -127,7 +131,9 @@ mod tests;
 ///   or [`IoOperation::ReadSnapshot`] when retained storage fails during
 ///   assembly, a full filesystem included.
 /// - Every verdict [`verify_contents`](super::verify_contents) gives the
-///   same container from bounded authentication onwards, as
+///   same container for Linux, or
+///   [`verify_contents_for_target`](super::verify_contents_for_target) for
+///   macOS, from bounded authentication onwards, as
 ///   [`PackageWriteError::Content`]: either signature over anything but M is
 ///   [`VerifyError::BadSignature`](crate::verify::VerifyError::BadSignature)
 ///   for its algorithm, Ed25519 checked first, and a key outside `trust`, a
@@ -136,7 +142,7 @@ mod tests;
 ///   [`VerifyError`](crate::verify::VerifyError) variants.
 // The signature is the one the finalization contract fixes: the prepared
 // package, the expectation, the signer's response, and the same trust,
-// request, architecture, limits and staging parent every full-content call
+// request, target, limits and staging parent every full-content call
 // takes. Grouping them into a struct would only restate that list.
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_package(
@@ -145,15 +151,17 @@ pub fn finalize_package(
     signed: &Signed,
     trust: &TrustSet,
     request: &VerifyRequest,
-    target_arch: TargetArch,
+    target: TargetPlatform,
     limits: &ContentLimits,
     staging_parent: &Path,
 ) -> Result<FinalizedPackage, PackageWriteError> {
+    check_target(target)?;
+
     // 1. The binding, the request and the architecture.
     if let Some(field) = prepared.binding().first_difference(expected_binding) {
         return Err(PackageWriteError::BindingMismatch { field });
     }
-    if let Some(field) = expected_binding.request_difference(request, target_arch) {
+    if let Some(field) = expected_binding.request_difference(request, target.arch) {
         return Err(PackageWriteError::BindingMismatch { field });
     }
 
@@ -178,7 +186,7 @@ pub fn finalize_package(
     let container = seam::after_assembly(&scope, container)?;
 
     // 6. The full pipeline, which takes ownership of the scope.
-    let contents = verify_retained(scope, container, trust, request, target_arch.into(), limits)
+    let contents = verify_retained(scope, container, trust, request, target.into(), limits)
         .map_err(|error| configured_disk(PackageWriteError::Content(error), configured))?;
 
     Ok(FinalizedPackage {
@@ -226,8 +234,9 @@ pub fn finalize_package(
 ///
 /// # Errors
 ///
-/// Whatever [`prepare_package`] returns, unchanged, and then `sign` is never
-/// called; [`PackageWriteError::Signer`] carrying the callback's error; and
+/// [`PackageWriteError::UnsupportedTarget`] first for an unsupported `target`,
+/// before any other check or I/O. Whatever [`prepare_package`] returns, unchanged,
+/// and then `sign` is never called; [`PackageWriteError::Signer`] carrying the callback's error; and
 /// then whatever [`finalize_package`] returns, unchanged.
 // The preparation's arguments, the finalization's trust, and the signer: the
 // composition takes exactly the union of what its three steps take.
@@ -237,7 +246,7 @@ pub fn prepare_sign_finalize<F>(
     pinset: Option<&str>,
     trust_set_bytes: Option<&[u8]>,
     request: &VerifyRequest,
-    target_arch: TargetArch,
+    target: TargetPlatform,
     limits: &ContentLimits,
     staging_parent: &Path,
     trust: &TrustSet,
@@ -246,12 +255,13 @@ pub fn prepare_sign_finalize<F>(
 where
     F: FnOnce(&[u8]) -> Result<Signed, SignerError>,
 {
+    check_target(target)?;
     let prepared = prepare_package(
         inputs,
         pinset,
         trust_set_bytes,
         request,
-        target_arch,
+        target,
         limits,
         staging_parent,
     )?;
@@ -262,7 +272,7 @@ where
         &signed,
         trust,
         request,
-        target_arch,
+        target,
         limits,
         staging_parent,
     );

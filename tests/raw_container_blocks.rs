@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::io::{Cursor, Read};
 
-use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch};
+use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch, TargetOs};
 use deploy_core::payload::{
     ArtifactInput, FORMAT_VERSION, RawArchiveBlock, append_trailer, read_package_container,
     rewrap_trailer,
@@ -56,6 +56,7 @@ fn the_raw_blocks_survive_a_rewrap_onto_another_base() {
         version: "1.0.0".to_string(),
         commit: "a".repeat(40),
         target_arch: TargetArch::X86_64,
+        target_os: TargetOs::Linux,
         kind: ArtifactKind::StaticAssets,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: "fixture".to_string(),

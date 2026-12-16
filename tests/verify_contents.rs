@@ -16,7 +16,7 @@ use deploy_core::image::{
     ImagePlatform, ImageProvenance, ProductBuildProvenance, ReferenceLifecycle, RegistryProvenance,
     canonical_runtime_alias,
 };
-use deploy_core::manifest::{ArtifactKind, Disposition, ManifestError, TargetArch};
+use deploy_core::manifest::{ArtifactKind, Disposition, ManifestError, TargetArch, TargetOs};
 use deploy_core::package::{
     ContentError, ContentLimits, IoOperation, LimitResource, PublicationError, RetainedBytes,
     UploadRefusal, VerifiedContents, VerifiedImages, verify_contents,
@@ -358,6 +358,7 @@ fn write(signer: &Signer, inputs: &[Input], component: &str, commit: &str) -> Ve
                 version: VERSION.to_string(),
                 commit: commit.to_string(),
                 target_arch: input.arch,
+                target_os: TargetOs::Linux,
                 kind: input.kind,
                 dispositions: BTreeSet::from([Disposition::Install]),
                 archive_path: input.path.to_string(),
@@ -714,6 +715,7 @@ fn a_reserved_trust_package_verifies_only_under_an_advancing_epoch() {
         version: "8".to_string(),
         commit: COMMIT.to_string(),
         target_arch: TargetArch::X86_64,
+        target_os: TargetOs::Linux,
         kind: ArtifactKind::StaticAssets,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: "trust-set.json".to_string(),

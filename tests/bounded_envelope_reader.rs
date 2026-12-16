@@ -3,7 +3,7 @@ use std::io::{Cursor, empty};
 #[cfg(feature = "test-support")]
 use std::io::{Seek as _, SeekFrom, Write as _};
 
-use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch};
+use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch, TargetOs};
 use deploy_core::payload::{
     ArtifactInput, DetachedSignature, EnvelopeBlock, PayloadError, Signed, append_trailer,
     append_trailer_signed, open, read_package_container,
@@ -44,6 +44,7 @@ fn a_consumer_can_read_bounded_metadata_without_a_trust_set() {
         version: "1.0.0".to_string(),
         commit: "a".repeat(40),
         target_arch: TargetArch::X86_64,
+        target_os: TargetOs::Linux,
         kind: ArtifactKind::StaticAssets,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: "fixture".to_string(),
@@ -98,6 +99,7 @@ fn a_consumer_can_parse_an_unsigned_bounded_manifest() {
         version: "1.0.0".to_string(),
         commit: "a".repeat(40),
         target_arch: TargetArch::X86_64,
+        target_os: TargetOs::Linux,
         kind: ArtifactKind::StaticAssets,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: "fixture".to_string(),
@@ -137,6 +139,7 @@ fn a_consumer_can_write_the_widened_fixture_sparsely() {
         version: "1.0.0".to_string(),
         commit: "a".repeat(40),
         target_arch: TargetArch::X86_64,
+        target_os: TargetOs::Linux,
         kind: ArtifactKind::StaticAssets,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: "fixture".to_string(),

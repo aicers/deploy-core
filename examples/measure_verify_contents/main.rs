@@ -35,7 +35,7 @@ use deploy_core::image::{
     IMAGE_DECLARATION_SCHEMA, ImageArchitecture, ImageDeclaration, ImageOs, ImageOwner,
     ImagePlatform, ImageProvenance, ProductBuildProvenance, ReferenceLifecycle,
 };
-use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch};
+use deploy_core::manifest::{ArtifactKind, Disposition, TargetArch, TargetOs};
 use deploy_core::package::{ContentLimits, VerifiedImages, verify_contents};
 use deploy_core::payload::{
     ArtifactInput, DetachedSignature, FOOTER_SIZE, Signed, SignerError, append_trailer_signed,
@@ -166,6 +166,7 @@ fn generate(kind: &str, dir: &Path) -> Result<(), Failure> {
             version: VERSION.to_string(),
             commit: COMMIT.to_string(),
             target_arch: TargetArch::X86_64,
+            target_os: TargetOs::Linux,
             kind,
             dispositions: BTreeSet::from([Disposition::Install]),
             archive_path: path,

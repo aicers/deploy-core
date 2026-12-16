@@ -206,6 +206,7 @@ fn input(dir: &Path, archive_path: &str, kind: ArtifactKind, bytes: &[u8]) -> Ar
         version: "1.0.0".to_string(),
         commit: COMMIT.to_string(),
         target_arch: TargetArch::X86_64,
+        target_os: TargetOs::Linux,
         kind,
         dispositions: BTreeSet::from([Disposition::Install]),
         archive_path: archive_path.to_string(),

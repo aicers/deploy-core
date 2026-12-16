@@ -16,7 +16,9 @@ use super::super::prepare_fixture::{
 };
 use super::super::{PublicationOperation, VerifiedImages, reopen_prepared};
 use super::*;
-use crate::manifest::{ArtifactKind, MANIFEST_FORMAT_VERSION, PayloadManifest};
+use crate::manifest::{
+    ArtifactKind, MANIFEST_FORMAT_VERSION, PayloadManifest, TargetArch, TargetOs, TargetPlatform,
+};
 use crate::payload::{
     DetachedSignature, FOOTER_SIZE, FORMAT_VERSION, MAGIC, append_trailer_signed, counters,
 };
@@ -145,7 +147,7 @@ fn finalize(
         signed,
         trust,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         limits,
         staging.path(),
     )
@@ -354,7 +356,7 @@ fn six_images_finalize_into_exactly_the_prepared_blocks() {
             &signed,
             &key.trust(),
             &request(),
-            arch,
+            TargetPlatform::linux(arch),
             &ContentLimits::default(),
             staging.path(),
         )
@@ -586,7 +588,7 @@ fn child_finalizes_a_reopened_preparation() {
         Path::new(&dir),
         &binding,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &limits,
         Path::new(&staging),
     )
@@ -597,7 +599,7 @@ fn child_finalizes_a_reopened_preparation() {
         &signed,
         &trust,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &limits,
         Path::new(&staging),
     )
@@ -802,7 +804,7 @@ fn a_wrong_expected_binding_names_its_first_differing_field() {
             &case.signed(),
             &case.key.trust(),
             &request(),
-            TargetArch::X86_64,
+            TargetPlatform::linux(TargetArch::X86_64),
             &ContentLimits::default(),
             case.staging.path(),
         ));
@@ -821,7 +823,7 @@ fn a_wrong_expected_binding_names_its_first_differing_field() {
         &case.signed(),
         &case.key.trust(),
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         case.staging.path(),
     ));
@@ -852,7 +854,7 @@ fn a_request_or_architecture_other_than_the_binding_is_a_mismatch() {
             &case.signed(),
             &case.key.trust(),
             request,
-            arch,
+            TargetPlatform::linux(arch),
             &ContentLimits::default(),
             case.staging.path(),
         ));
@@ -875,7 +877,7 @@ fn a_preparation_of_other_inputs_does_not_match_the_original_binding() {
         &signed,
         &case.key.trust(),
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         case.staging.path(),
     ));
@@ -926,7 +928,7 @@ fn a_changed_manifest_is_caught_by_the_rehash() {
             &case.key.sign(&changed),
             &case.key.trust(),
             &request(),
-            TargetArch::X86_64,
+            TargetPlatform::linux(TargetArch::X86_64),
             &ContentLimits::default(),
             case.staging.path(),
         ));
@@ -957,7 +959,7 @@ fn a_same_length_archive_substitution_is_caught_by_the_rehash() {
         &case.signed(),
         &case.key.trust(),
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         case.staging.path(),
     ));
@@ -1227,7 +1229,7 @@ fn a_trust_package_finalizes_only_past_the_active_epoch() {
             &signed,
             &trust,
             &trust_request,
-            TargetArch::X86_64,
+            TargetPlatform::linux(TargetArch::X86_64),
             &ContentLimits::default(),
             staging.path(),
         )
@@ -1379,33 +1381,52 @@ fn the_key_hint_selects_and_never_denies_exactly_as_verify_package() {
 
 #[test]
 fn the_composition_is_byte_identical_to_its_three_steps() {
-    let case = Case::of(&six_images(TargetArch::X86_64));
-    let three = case.finalize().expect("finalizes");
+    use super::super::prepare_fixture::{MACOS, prepare_macos};
 
-    let seen = RefCell::new(Vec::new());
-    let staging = Dir::new();
-    let one = prepare_sign_finalize(
-        &case.ready.inputs,
-        None,
-        None,
-        &request(),
-        TargetArch::X86_64,
-        &ContentLimits::default(),
-        staging.path(),
-        &case.key.trust(),
-        |manifest| {
-            seen.borrow_mut().extend_from_slice(manifest);
-            Ok(case.key.sign(manifest))
-        },
-    )
-    .expect("the composition finalizes");
-    assert_eq!(&seen.borrow()[..], case.package().manifest_bytes());
-    assert_eq!(read_all(one.bytes()), read_all(three.bytes()));
-    assert_eq!(one.binding(), three.binding());
-    // Only the finalization's own scope is left; the preparation's is gone.
-    assert_eq!(staging.entries().len(), 1, "{:?}", staging.entries());
-    drop(one);
-    assert_eq!(staging.entries(), [] as [String; 0]);
+    for (ready, target) in [
+        (
+            prepare(&six_images(TargetArch::X86_64), &ContentLimits::default()).ok(),
+            TargetPlatform::linux(TargetArch::X86_64),
+        ),
+        (prepare_macos(), MACOS),
+    ] {
+        let key = Key::new();
+        let staging = Dir::new();
+        let three = finalize_package(
+            &ready.package,
+            ready.package.binding(),
+            &key.sign(ready.package.manifest_bytes()),
+            &key.trust(),
+            &request(),
+            target,
+            &ContentLimits::default(),
+            staging.path(),
+        )
+        .expect("finalizes");
+        let seen = RefCell::new(Vec::new());
+        let composed_staging = Dir::new();
+        let one = prepare_sign_finalize(
+            &ready.inputs,
+            None,
+            None,
+            &request(),
+            target,
+            &ContentLimits::default(),
+            composed_staging.path(),
+            &key.trust(),
+            |manifest| {
+                seen.borrow_mut().extend_from_slice(manifest);
+                Ok(key.sign(manifest))
+            },
+        )
+        .expect("the composition finalizes");
+        assert_eq!(&seen.borrow()[..], ready.package.manifest_bytes());
+        assert_eq!(read_all(one.bytes()), read_all(three.bytes()));
+        assert_eq!(one.binding(), three.binding());
+        assert_eq!(composed_staging.entries().len(), 1);
+        drop(one);
+        assert_eq!(composed_staging.entries(), [] as [String; 0]);
+    }
 }
 
 #[test]
@@ -1417,7 +1438,7 @@ fn a_signer_error_is_reported_as_the_signer() {
         None,
         None,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         staging.path(),
         &case.key.trust(),
@@ -1448,7 +1469,7 @@ fn a_preparation_refusal_surfaces_unchanged_and_never_signs() {
         None,
         None,
         &wrong,
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         staging.path(),
     )
@@ -1459,7 +1480,7 @@ fn a_preparation_refusal_surfaces_unchanged_and_never_signs() {
         None,
         None,
         &wrong,
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         staging.path(),
         &case.key.trust(),
@@ -1484,7 +1505,7 @@ fn a_finalization_refusal_surfaces_unchanged() {
         None,
         None,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         staging.path(),
         &stranger.trust(),
@@ -1608,7 +1629,7 @@ fn prepare_marked(inputs: &[ArtifactInput], staging: &Dir, release_build: bool) 
         None,
         None,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         staging.path(),
         release_build,
@@ -1665,7 +1686,7 @@ fn an_unmarked_preparation_keeps_prepare_packages_bytes() {
         None,
         None,
         &request(),
-        TargetArch::X86_64,
+        TargetPlatform::linux(TargetArch::X86_64),
         &ContentLimits::default(),
         staging.path(),
     )
@@ -1679,4 +1700,100 @@ fn an_unmarked_preparation_keeps_prepare_packages_bytes() {
             .is_release_build()
     );
     assert_ne!(marked.manifest_bytes(), plain.manifest_bytes());
+}
+
+#[test]
+fn a_macos_package_finalizes_and_verifies_for_its_target() {
+    use super::super::prepare_fixture::{MACOS, prepare_macos};
+    use super::super::{verify_contents_for_target, verify_upload};
+    use crate::verify::UploadRequest;
+
+    let ready = prepare_macos();
+    let package = &ready.package;
+    let key = Key::new();
+    let staging = Dir::new();
+    let finalized = finalize_package(
+        package,
+        package.binding(),
+        &key.sign(package.manifest_bytes()),
+        &key.trust(),
+        &request(),
+        MACOS,
+        &ContentLimits::default(),
+        staging.path(),
+    )
+    .expect("finalized");
+    let bytes = read_all(finalized.bytes());
+    verify_contents_for_target(
+        Cursor::new(&bytes),
+        &key.trust(),
+        &request(),
+        MACOS,
+        &ContentLimits::default(),
+        staging.path(),
+    )
+    .expect("verified for macOS");
+    verify_upload(
+        Cursor::new(&bytes),
+        &key.trust(),
+        &UploadRequest::new(NAMESPACE).unwrap(),
+        &ContentLimits::default(),
+        staging.path(),
+    )
+    .expect("verified for upload");
+    let error = verify(&bytes, &key.trust(), &request(), TargetArch::Aarch64).unwrap_err();
+    assert!(
+        matches!(error, ContentError::TargetMismatch { expected, actual, .. }
+        if expected == TargetPlatform::linux(TargetArch::Aarch64) && actual == MACOS)
+    );
+}
+
+#[test]
+fn finalization_for_another_target_is_refused() {
+    use super::super::prepare_fixture::{MACOS, prepare_macos};
+
+    let ready = prepare_macos();
+    let package = &ready.package;
+    let before = capture(package);
+    let key = Key::new();
+    let signed = key.sign(package.manifest_bytes());
+    let staging = Dir::new();
+    let linux = TargetPlatform::linux(TargetArch::Aarch64);
+    let error = finalize_package(
+        package,
+        package.binding(),
+        &signed,
+        &key.trust(),
+        &request(),
+        linux,
+        &ContentLimits::default(),
+        staging.path(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PackageWriteError::Content(ContentError::TargetMismatch { expected, actual, .. })
+        if expected == linux && actual == MACOS),
+        "{error:?}"
+    );
+    let other = Case::new();
+    let target = TargetPlatform {
+        os: TargetOs::Macos,
+        arch: TargetArch::X86_64,
+    };
+    let error = finalize_package(
+        package,
+        other.package().binding(),
+        &signed,
+        &key.trust(),
+        &request(),
+        target,
+        &ContentLimits::default(),
+        &staging.path().join("absent"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, PackageWriteError::UnsupportedTarget { target: actual } if actual == target)
+    );
+    assert_unchanged(package, &before);
+    assert_eq!(staging.entries(), [] as [String; 0]);
 }

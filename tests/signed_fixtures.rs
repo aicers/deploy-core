@@ -20,7 +20,9 @@ use deploy_core::image::{
     ImagePlatform, ImageProvenance, ProductBuildProvenance, ReferenceLifecycle, RegistryProvenance,
     canonical_runtime_alias,
 };
-use deploy_core::manifest::{ArtifactKind, Disposition, MANIFEST_FORMAT_VERSION, TargetArch};
+use deploy_core::manifest::{
+    ArtifactKind, Disposition, MANIFEST_FORMAT_VERSION, TargetArch, TargetOs, TargetPlatform,
+};
 use deploy_core::package::{
     ContentError, ContentLimits, FinalizedPackage, PreparationBinding, VerifiedContents,
     VerifiedImages, finalize_package, prepare_package, prepare_sign_finalize, reopen_prepared,
@@ -396,6 +398,7 @@ fn inputs(
                 version: version.to_string(),
                 commit: COMMIT.to_string(),
                 target_arch: arch,
+                target_os: TargetOs::Linux,
                 kind: artifact.kind,
                 dispositions: BTreeSet::from([Disposition::Install]),
                 archive_path: artifact.path.to_string(),
@@ -458,7 +461,7 @@ fn an_outer_build_with_its_own_image_and_three_dependencies_finalizes_and_reveri
             None,
             None,
             &request,
-            arch,
+            TargetPlatform::linux(arch),
             &ContentLimits::default(),
             staging.path(),
             &signer.trust(),
@@ -526,7 +529,7 @@ fn the_detached_flow_across_a_persisted_preparation_gives_the_same_package() {
         None,
         None,
         &request,
-        arch,
+        TargetPlatform::linux(arch),
         &limits,
         build_staging.path(),
     )
@@ -548,7 +551,7 @@ fn the_detached_flow_across_a_persisted_preparation_gives_the_same_package() {
         &persisted,
         &binding,
         &request,
-        arch,
+        TargetPlatform::linux(arch),
         &limits,
         staging.path(),
     )
@@ -559,7 +562,7 @@ fn the_detached_flow_across_a_persisted_preparation_gives_the_same_package() {
         &response,
         &signer.trust(),
         &request,
-        arch,
+        TargetPlatform::linux(arch),
         &limits,
         staging.path(),
     )
@@ -573,7 +576,7 @@ fn the_detached_flow_across_a_persisted_preparation_gives_the_same_package() {
         None,
         None,
         &request,
-        arch,
+        TargetPlatform::linux(arch),
         &limits,
         composed_staging.path(),
         &signer.trust(),
@@ -605,7 +608,7 @@ fn an_image_free_native_package_finalizes_and_reverifies() {
         None,
         None,
         &request,
-        arch,
+        TargetPlatform::linux(arch),
         &ContentLimits::default(),
         staging.path(),
         &signer.trust(),
@@ -635,7 +638,7 @@ fn a_reserved_trust_package_finalizes_and_reverifies_under_its_epoch() {
         None,
         None,
         &request,
-        arch,
+        TargetPlatform::linux(arch),
         &ContentLimits::default(),
         staging.path(),
         &signer.trust_at(4),
@@ -834,7 +837,7 @@ fn the_checked_in_signed_v6_package_verifies_in_full() {
         None,
         None,
         &request,
-        fixture::TARGET,
+        TargetPlatform::linux(fixture::TARGET),
         &limits,
         staging.path(),
     )
