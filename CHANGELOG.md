@@ -4,6 +4,12 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0](https://github.com/aicers/deploy-core/compare/0.12.0...0.13.0) - 2026-12-16
+
+### Added
+
+- [**breaking**] write macOS packages for a target platform ([#255](https://github.com/aicers/deploy-core/pull/255))
+
 ## [0.12.0](https://github.com/aicers/deploy-core/compare/0.11.1...0.12.0) - 2026-12-14
 
 ### Added
