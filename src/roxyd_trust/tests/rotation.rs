@@ -80,6 +80,13 @@ fn smaller_parameter_sets_are_refused_on_leaves_and_intermediates() {
         let error = validate(&cert, &key, &foreign.pem, &foreign.pem).unwrap_err();
         assert!(matches!(error, TrustError::ChainInvalid(_)));
         redacted(&error);
+        // The leaf signature is supported; only the intermediate's signature
+        // uses the excluded parameter set.
+        let supported_intermediate = ca(&PKCS_ML_DSA_87, "supported", Some(&foreign));
+        let (cert, key) = credential(&supported_intermediate, &PKCS_ML_DSA_87, false);
+        let error = validate(&cert, &key, &supported_intermediate.pem, &foreign.pem).unwrap_err();
+        assert!(matches!(error, TrustError::ChainInvalid(_)));
+        redacted(&error);
         let intermediate = ca(alg, "intermediate", Some(&root));
         let (cert, key) = credential(&intermediate, &PKCS_ML_DSA_87, false);
         let error = validate(&cert, &key, &intermediate.pem, &root.pem).unwrap_err();
@@ -90,6 +97,34 @@ fn smaller_parameter_sets_are_refused_on_leaves_and_intermediates() {
         assert!(matches!(error, TrustError::UnsupportedKey));
         redacted(&error);
     }
+}
+
+#[test]
+fn mldsa_keys_still_require_exactly_one_pkcs8_pem_block() {
+    let root = ca(&PKCS_ML_DSA_87, "root", None);
+    let (cert, key) = credential(&root, &PKCS_ML_DSA_87, false);
+    for invalid in [
+        key.replace("PRIVATE KEY", "EC PRIVATE KEY"),
+        key.replace("PRIVATE KEY", "ML-DSA PRIVATE KEY"),
+        format!("{key}{key}"),
+        "not PEM".to_string(),
+    ] {
+        let error = validate(&cert, &invalid, &root.pem, &root.pem).unwrap_err();
+        assert!(matches!(error, TrustError::Pem { .. }));
+        // PEM errors can identify a block's label, but must never carry its
+        // encoded body (or the body of the certificate).
+        for text in [error.to_string(), format!("{error:?}")] {
+            for pem in [&key, &cert] {
+                assert!(!text.contains(pem));
+                assert!(!text.contains(pem.lines().nth(1).unwrap()));
+            }
+        }
+    }
+    assert_eq!(
+        TrustError::UnsupportedKey.to_string(),
+        "roxyd private key is not a supported PKCS#8 ECDSA, RSA, or ML-DSA-87 key"
+    );
+    redacted(&TrustError::UnsupportedKey);
 }
 
 #[test]

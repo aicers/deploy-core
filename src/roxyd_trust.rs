@@ -26,7 +26,8 @@
 //! CA bundle" is **not** a correct check and this module never makes it. Instead the
 //! leaf is required to chain to a separate, root-owned **client-identity anchor** —
 //! an install-time file holding every root of the current trust set
-//! (`client-anchor.pem`) — while the CA bundle is validated only for its own purpose (parses, non-empty).
+//! (`client-anchor.pem`) — while the CA bundle is validated only for its own
+//! purpose (parses, non-empty).
 //!
 //! # The bytes validated are the bytes installed
 //!
@@ -440,8 +441,8 @@ fn require_client_auth(leaf: &X509Certificate<'_>) -> Result<(), TrustError> {
 /// Returns whether the PKCS#8 private key `key_der` corresponds to the public key in
 /// `cert`. ECDSA P-256/P-384, RSA and ML-DSA-87 are supported; the derived
 /// public key (uncompressed EC point, DER `RSAPublicKey`, or raw ML-DSA key) is
-/// compared to the certificate's `SubjectPublicKeyInfo` subject public key, which carries the same
-/// encoding.
+/// compared to the certificate's `SubjectPublicKeyInfo` subject public key,
+/// which carries the same encoding.
 ///
 /// Which keys are read is fixed by [`key_profile`]: a key outside it is
 /// [`TrustError::UnsupportedKey`] even where the provider's parser would take it, and
