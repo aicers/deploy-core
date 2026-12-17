@@ -25,8 +25,8 @@
 //! `control.rs`). The two roles need not share an issuer, so "the leaf chains to the
 //! CA bundle" is **not** a correct check and this module never makes it. Instead the
 //! leaf is required to chain to a separate, root-owned **client-identity anchor** —
-//! an install-time snapshot of the internal CA *root* (`client-anchor.pem`) — while
-//! the CA bundle is validated only for its own purpose (parses, non-empty).
+//! an install-time file holding every root of the current trust set
+//! (`client-anchor.pem`) — while the CA bundle is validated only for its own purpose (parses, non-empty).
 //!
 //! # The bytes validated are the bytes installed
 //!
@@ -48,7 +48,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair,
-    EcdsaSigningAlgorithm, KeyPair, RsaKeyPair,
+    EcdsaSigningAlgorithm, KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair, RsaKeyPair,
 };
 use base64::Engine as _;
 use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
@@ -67,14 +67,11 @@ use crate::generation::{make_dir_0700, parse_generation, write_file_0600};
 
 mod key_profile;
 
-/// The signature algorithms the chain check accepts. bootroot issues ECDSA P-256
-/// leaves today (rcgen's default), but P-384 and RSA are listed so a future CA
-/// profile change does not silently fail closed.
-///
-/// Exactly these seven: ECDSA over P-256 and P-384, each with SHA-256 and
-/// SHA-384, and RSA PKCS#1 v1.5 with a 2048- to 8192-bit modulus and SHA-256,
-/// SHA-384 or SHA-512. The provider module offers more (P-521, Ed25519,
-/// RSA-PSS, the 3072-bit-minimum RSA variants); none of them is accepted.
+/// The eight signature algorithms the chain check accepts: ECDSA over P-256
+/// and P-384, each with SHA-256 and SHA-384; RSA PKCS#1 v1.5 with a 2048- to
+/// 8192-bit modulus and SHA-256, SHA-384 or SHA-512; and ML-DSA-87.
+/// P-521, Ed25519, RSA-PSS, the 3072-bit-minimum RSA variants, ML-DSA-44
+/// and ML-DSA-65 remain excluded.
 static SUPPORTED_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
     webpki::aws_lc_rs::ECDSA_P256_SHA256,
     webpki::aws_lc_rs::ECDSA_P256_SHA384,
@@ -83,6 +80,7 @@ static SUPPORTED_SIG_ALGS: &[&dyn SignatureVerificationAlgorithm] = &[
     webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256,
     webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA384,
     webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA512,
+    webpki::aws_lc_rs::ML_DSA_87,
 ];
 
 /// The PEM label of an X.509 certificate.
@@ -158,8 +156,8 @@ pub enum TrustError {
     KeyMismatch,
 
     /// The private key is in a format this helper cannot check (not a PKCS#8
-    /// ECDSA/RSA key).
-    #[error("roxyd private key is not a supported PKCS#8 ECDSA or RSA key")]
+    /// ECDSA, RSA, or ML-DSA-87 key).
+    #[error("roxyd private key is not a supported PKCS#8 ECDSA, RSA, or ML-DSA-87 key")]
     UnsupportedKey,
 
     /// The leaf certificate does not chain to the root-owned client-identity anchor.
@@ -170,7 +168,7 @@ pub enum TrustError {
     #[error("roxyd CA bundle contains no certificates")]
     EmptyCaBundle,
 
-    /// The client-identity anchor snapshot is not a self-signed CA certificate.
+    /// A certificate in the client-identity trust set is not a usable self-signed CA.
     #[error("client-identity anchor is not a self-signed CA certificate: {0}")]
     BadAnchor(String),
 
@@ -342,8 +340,8 @@ fn require_all(blocks: &[PemBlock], label: &str, role: &str) -> Result<Vec<Vec<u
 /// - the certificate and private key correspond;
 /// - the certificate is within its validity window;
 /// - the certificate permits TLS **client** authentication (clientAuth EKU);
-/// - the leaf chains to the client-identity **anchor** (the internal CA root
-///   snapshot), *not* to the CA bundle;
+/// - the leaf chains to a root in the client-identity **anchor** (every root of
+///   the current trust set), *not* to the CA bundle;
 /// - the CA bundle parses and is non-empty.
 ///
 /// # Errors
@@ -382,10 +380,11 @@ pub fn validate_material(
 
     let anchor_blocks = parse_pem_strict(anchor_pem, "anchor")?;
     let anchor_ders = require_all(&anchor_blocks, LABEL_CERTIFICATE, "anchor")?;
-    let anchor_der = anchor_ders
-        .first()
-        .cloned()
-        .ok_or_else(|| TrustError::BadAnchor("anchor contains no certificate".to_string()))?;
+    if anchor_ders.is_empty() {
+        return Err(TrustError::BadAnchor(
+            "anchor contains no certificate".to_string(),
+        ));
+    }
 
     // 2. Parse the leaf and check the cheap, message-friendly conditions first.
     let (_, leaf) = X509Certificate::from_der(&leaf_der).map_err(|e| TrustError::Parse {
@@ -415,11 +414,11 @@ pub fn validate_material(
 
     // 4. Chain the leaf to the root-owned anchor. Intermediates come from the cert
     //    file's chain and the staged CA bundle: providing agent-writable intermediates
-    //    is safe because the trust anchor is our clean root snapshot, so a forged
+    //    is safe because the trust anchor is our current root trust set, so a forged
     //    intermediate can only fail to build a path, never substitute the root.
     let mut intermediates: Vec<Vec<u8>> = cert_ders[1..].to_vec();
     intermediates.extend(ca_ders.iter().cloned());
-    verify_chain(&leaf_der, &intermediates, &anchor_der, now_unix)?;
+    verify_chain(&leaf_der, &intermediates, &anchor_ders, now_unix)?;
     Ok(())
 }
 
@@ -439,9 +438,9 @@ fn require_client_auth(leaf: &X509Certificate<'_>) -> Result<(), TrustError> {
 }
 
 /// Returns whether the PKCS#8 private key `key_der` corresponds to the public key in
-/// `cert`. ECDSA P-256/P-384 and RSA are supported, tried in that order; the derived
-/// public key (uncompressed EC point, or DER `RSAPublicKey`) is compared to the
-/// certificate's `SubjectPublicKeyInfo` subject public key, which carries the same
+/// `cert`. ECDSA P-256/P-384, RSA and ML-DSA-87 are supported; the derived
+/// public key (uncompressed EC point, DER `RSAPublicKey`, or raw ML-DSA key) is
+/// compared to the certificate's `SubjectPublicKeyInfo` subject public key, which carries the same
 /// encoding.
 ///
 /// Which keys are read is fixed by [`key_profile`]: a key outside it is
@@ -470,6 +469,11 @@ fn key_matches_cert(key_der: &[u8], cert: &X509Certificate<'_>) -> Result<bool, 
                 Err(_) => key.public_key_is(cert_spki),
             });
         }
+        Some(ProfiledKey::MlDsa87) => {
+            let key = PqdsaKeyPair::from_pkcs8(&ML_DSA_87_SIGNING, key_der)
+                .map_err(|_| TrustError::UnsupportedKey)?;
+            return Ok(key.public_key().as_ref() == cert_spki);
+        }
         None => {}
     }
     Err(TrustError::UnsupportedKey)
@@ -481,17 +485,31 @@ fn ec_key_derives(alg: &'static EcdsaSigningAlgorithm, key_der: &[u8], embedded:
     EcdsaKeyPair::from_pkcs8(alg, key_der).is_ok_and(|kp| kp.public_key().as_ref() == embedded)
 }
 
-/// Cryptographically verifies that `leaf_der` chains to `anchor_der` for TLS client
-/// authentication, using `intermediates` for path building, at `now_unix`.
+/// Cryptographically verifies that `leaf_der` chains to any of `anchor_ders`
+/// for TLS client authentication, using `intermediates` for path building, at `now_unix`.
 fn verify_chain(
     leaf_der: &[u8],
     intermediates: &[Vec<u8>],
-    anchor_der: &[u8],
+    anchor_ders: &[Vec<u8>],
     now_unix: u64,
 ) -> Result<(), TrustError> {
-    let anchor_cert = CertificateDer::from(anchor_der);
-    let anchor = webpki::anchor_from_trusted_cert(&anchor_cert)
-        .map_err(|e| TrustError::ChainInvalid(format!("anchor unusable: {e}")))?;
+    let anchor_certs: Vec<_> = anchor_ders
+        .iter()
+        .map(|der| CertificateDer::from(der.as_slice()))
+        .collect();
+    let anchors = anchor_certs
+        .iter()
+        .enumerate()
+        .map(|(index, cert)| {
+            webpki::anchor_from_trusted_cert(cert).map_err(|e| {
+                TrustError::ChainInvalid(format!(
+                    "anchor certificate {} of {} unusable: {e}",
+                    index + 1,
+                    anchor_certs.len()
+                ))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let leaf_cert = CertificateDer::from(leaf_der);
     let ee = EndEntityCert::try_from(&leaf_cert)
         .map_err(|e| TrustError::ChainInvalid(format!("leaf unusable: {e}")))?;
@@ -502,7 +520,7 @@ fn verify_chain(
     let now = UnixTime::since_unix_epoch(Duration::from_secs(now_unix));
     ee.verify_for_usage(
         SUPPORTED_SIG_ALGS,
-        &[anchor],
+        &anchors,
         &inter,
         now,
         KeyUsage::client_auth(),
@@ -513,36 +531,44 @@ fn verify_chain(
     Ok(())
 }
 
-/// Validates the client-identity **anchor** snapshot before it is written: it must be
-/// well-formed PEM, parse as a certificate, be self-signed (issuer == subject), carry
-/// `cA = true`, and be usable by webpki as a trust anchor. bootler runs this over the
-/// bytes it reads from bootroot's internal CA root at install time, so a wrong or
-/// truncated snapshot is caught before it can silently break every later activation.
+/// Validates every root of the current trust set before the anchor file is written.
+/// Each certificate must be well-formed PEM, self-signed (issuer == subject),
+/// carry `cA = true`, and be usable by webpki as a trust anchor. This is a
+/// shape check; it does not verify signatures or chains.
 ///
 /// # Errors
 ///
-/// Returns [`TrustError::BadAnchor`] (or a PEM/parse error) when the bytes are not a
-/// self-signed CA certificate.
+/// Returns [`TrustError::BadAnchor`] for the first unusable certificate, naming
+/// its position, or a PEM error for malformed PEM.
 pub fn validate_anchor(anchor_pem: &[u8]) -> Result<(), TrustError> {
     let blocks = parse_pem_strict(anchor_pem, "anchor")?;
     let ders = require_all(&blocks, LABEL_CERTIFICATE, "anchor")?;
-    let der = ders
-        .first()
-        .ok_or_else(|| TrustError::BadAnchor("no certificate".to_string()))?;
-    let (_, cert) = X509Certificate::from_der(der)
-        .map_err(|e| TrustError::BadAnchor(format!("not a certificate: {e}")))?;
-    if cert.subject().as_raw() != cert.issuer().as_raw() {
-        return Err(TrustError::BadAnchor("not self-signed".to_string()));
+    if ders.is_empty() {
+        return Err(TrustError::BadAnchor("no certificate".to_string()));
     }
-    let is_ca = cert.extensions().iter().any(
-        |ext| matches!(ext.parsed_extension(), ParsedExtension::BasicConstraints(bc) if bc.ca),
-    );
-    if !is_ca {
-        return Err(TrustError::BadAnchor("not a CA certificate".to_string()));
+    for (index, der) in ders.iter().enumerate() {
+        let bad = |reason| {
+            TrustError::BadAnchor(format!(
+                "certificate {} of {}: {reason}",
+                index + 1,
+                ders.len()
+            ))
+        };
+        let (_, cert) =
+            X509Certificate::from_der(der).map_err(|e| bad(format!("not a certificate: {e}")))?;
+        if cert.subject().as_raw() != cert.issuer().as_raw() {
+            return Err(bad("not self-signed".to_string()));
+        }
+        let is_ca = cert.extensions().iter().any(
+            |ext| matches!(ext.parsed_extension(), ParsedExtension::BasicConstraints(bc) if bc.ca),
+        );
+        if !is_ca {
+            return Err(bad("not a CA certificate".to_string()));
+        }
+        let anchor_cert = CertificateDer::from(der.as_slice());
+        webpki::anchor_from_trusted_cert(&anchor_cert)
+            .map_err(|e| bad(format!("unusable as a trust anchor: {e}")))?;
     }
-    let anchor_cert = CertificateDer::from(der.as_slice());
-    webpki::anchor_from_trusted_cert(&anchor_cert)
-        .map_err(|e| TrustError::BadAnchor(format!("unusable as a trust anchor: {e}")))?;
     Ok(())
 }
 
@@ -557,7 +583,7 @@ pub struct RoxydTrustPaths {
     pub staging_key: PathBuf,
     /// The staged CA bundle (`agent/roxyd/ca-bundle.pem`).
     pub staging_ca: PathBuf,
-    /// The root-owned client-identity anchor snapshot (`roxyd-tls/client-anchor.pem`).
+    /// Every root of the current client-identity trust set (`roxyd-tls/client-anchor.pem`).
     pub anchor: PathBuf,
     /// The root-owned trust tree root (`roxyd-tls/`), holding `active` and `gen-<n>/`.
     pub tls_dir: PathBuf,
@@ -678,6 +704,7 @@ fn file_name(path: &Path) -> std::ffi::OsString {
 #[cfg(test)]
 mod tests {
     mod provider;
+    mod rotation;
 
     use std::path::{Path, PathBuf};
 
