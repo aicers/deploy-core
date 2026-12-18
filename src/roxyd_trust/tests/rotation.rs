@@ -385,6 +385,69 @@ fn first_anchor_oid_detection_ignores_parameters() {
 }
 
 #[test]
+fn leaf_errors_precede_new_anchor_shape_errors() {
+    let root = ca(&PKCS_ECDSA_P256_SHA256, "valid", None);
+    let invalid = non_ca(&PKCS_ML_DSA_87);
+    let anchors = format!("{}{}", root.pem, invalid.pem);
+    for failure in ["validity", "clientAuth", "key mismatch"] {
+        let fx = fixture();
+        stage_valid(&fx);
+        activate_with_paths(&fx.paths).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        let (before, after) = window_now();
+        params.not_before = before;
+        params.not_after = after;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        match failure {
+            "validity" => {
+                params.not_before = now_offset() - time::Duration::days(10);
+                params.not_after = now_offset() - time::Duration::days(1);
+            }
+            "clientAuth" => {
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            }
+            _ => {}
+        }
+        let cert = params.signed_by(&key, &root.issuer).unwrap().pem();
+        let key = if failure == "key mismatch" {
+            KeyPair::generate().unwrap().serialize_pem()
+        } else {
+            key.serialize_pem()
+        };
+        std::fs::write(&fx.paths.anchor, &anchors).unwrap();
+        std::fs::write(&fx.paths.staging_cert, &cert).unwrap();
+        std::fs::write(&fx.paths.staging_key, &key).unwrap();
+        std::fs::write(&fx.paths.staging_ca, &root.pem).unwrap();
+        for error in [
+            validate_material(
+                cert.as_bytes(),
+                key.as_bytes(),
+                root.pem.as_bytes(),
+                anchors.as_bytes(),
+                super::super::now_unix(),
+            )
+            .unwrap_err(),
+            activate_with_paths(&fx.paths).unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    (failure, &error),
+                    ("validity", TrustError::Validity { .. })
+                        | ("clientAuth", TrustError::ClientAuthMissing)
+                        | ("key mismatch", TrustError::KeyMismatch)
+                ),
+                "{failure}: {error:?}"
+            );
+            redacted(&error);
+        }
+        assert_eq!(active_target(&fx), "gen-1");
+        assert!(!fx.paths.generation_dir(2).exists());
+        assert!(!fx.paths.tls_dir.join("gen-2.tmp").exists());
+    }
+}
+
+#[test]
 fn unparseable_anchor_is_checked_only_where_required() {
     use base64::Engine as _;
 
