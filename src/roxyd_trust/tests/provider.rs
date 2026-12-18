@@ -49,7 +49,7 @@ const RFC8032_TEST1_SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b3269
 /// What `webpki` reports, through [`TrustError::ChainInvalid`], for a leaf
 /// whose signature uses an algorithm outside the supported set: the offending
 /// algorithm identifier (Ed25519) and the identifiers of every accepted one.
-const ED25519_SIGNED_CHAIN_ERROR: &str = "UnsupportedSignatureAlgorithmContext(UnsupportedSignatureAlgorithmContext { signature_algorithm_id: [6, 3, 43, 101, 112], supported_algorithms: [0x06082a8648ce3d040302, 0x06082a8648ce3d040303, 0x06082a8648ce3d040302, 0x06082a8648ce3d040303, 0x06092a864886f70d01010b0500, 0x06092a864886f70d01010c0500, 0x06092a864886f70d01010d0500] })";
+const ED25519_SIGNED_CHAIN_ERROR: &str = "UnsupportedSignatureAlgorithmContext(UnsupportedSignatureAlgorithmContext { signature_algorithm_id: [6, 3, 43, 101, 112], supported_algorithms: [0x06082a8648ce3d040302, 0x06082a8648ce3d040303, 0x06082a8648ce3d040302, 0x06082a8648ce3d040303, 0x06092a864886f70d01010b0500, 0x06092a864886f70d01010c0500, 0x06092a864886f70d01010d0500, 0x0609608648016503040313] })";
 
 // DER tags and the object identifiers the encoding cases are built from.
 const TAG_INTEGER: u8 = 0x02;
@@ -786,4 +786,176 @@ fn hex_bytes(hex: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
         .collect()
+}
+
+#[test]
+fn mldsa87_pkcs8_forms_follow_the_provider_after_the_explicit_gate() {
+    use aws_lc_rs::signature::{ML_DSA_87_SIGNING, PqdsaKeyPair};
+    use rcgen::PKCS_ML_DSA_87;
+    const SEED: &[u8] = include_bytes!("../../../assets/test-fixtures/roxyd-trust/mldsa/seed.der");
+    let key = KeyPair::from_pkcs8_der_and_sign_algo(&SEED.into(), &PKCS_ML_DSA_87).unwrap();
+    let cert = self_signed_cert(&key);
+    assert_matches(SEED, &cert, "seed form");
+    for (der, name) in [
+        (
+            &include_bytes!("../../../assets/test-fixtures/roxyd-trust/mldsa/expanded.der")[..],
+            "expanded",
+        ),
+        (
+            &include_bytes!("../../../assets/test-fixtures/roxyd-trust/mldsa/both.der")[..],
+            "both",
+        ),
+    ] {
+        // Pin the observed provider support as well as the helper's outcome.
+        assert!(
+            PqdsaKeyPair::from_pkcs8(&ML_DSA_87_SIGNING, der).is_ok(),
+            "{name}"
+        );
+        assert_matches(der, &cert, name);
+    }
+    assert_unsupported(
+        include_bytes!("../../../assets/test-fixtures/roxyd-trust/mldsa/inconsistent.der"),
+        &cert,
+        "disagreeing seed and expanded key",
+    );
+    let info = private_key_info(SEED);
+    for der in [
+        pkcs8(
+            0,
+            &[info.algorithm, &[5, 0]].concat(),
+            info.private_key,
+            &[],
+        ),
+        pkcs8(1, info.algorithm, info.private_key, &[]),
+        pkcs8(0, info.algorithm, &[0x80, 1, 0], &[]),
+    ] {
+        assert_unsupported(&der, &cert, "malformed ML-DSA key or algorithm identifier");
+    }
+    let other = KeyPair::generate_for(&PKCS_ML_DSA_87).unwrap();
+    assert!(matches!(
+        matches(SEED, &self_signed_cert(&other)),
+        Ok(false)
+    ));
+}
+
+#[test]
+fn p521_private_keys_and_chains_stay_refused() {
+    use rcgen::PKCS_ECDSA_P521_SHA512;
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P521_SHA512).unwrap();
+    assert_unsupported(&key.serialize_der(), &self_signed_cert(&key), "P-521");
+    let ca = ca_with_key(key);
+    let leaf_key = KeyPair::generate().unwrap();
+    let (cert, key, _) = leaf_with_key(&ca, &leaf_key);
+    assert!(matches!(
+        validate(&ca, &cert, &key),
+        Err(TrustError::ChainInvalid(_))
+    ));
+}
+
+#[test]
+fn rsa_pss_chain_stays_refused() {
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{RSA_PSS_SHA256, RsaKeyPair},
+    };
+    use base64::Engine as _;
+    let ca = ca_with_key(KeyPair::from_pem(RSA_2048_CA).unwrap());
+    let leaf_key = KeyPair::generate().unwrap();
+    let (cert, key, _) = leaf_with_key(&ca, &leaf_key);
+    let der = pem_der(&cert);
+    let fields = elements(contents_of(&der));
+    let mut tbs = elements(contents_of(fields[0]));
+    let algorithm = tlv(
+        TAG_SEQUENCE,
+        webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY
+            .signature_alg_id()
+            .as_ref(),
+    );
+    tbs[2] = &algorithm;
+    let tbs = sequence(&tbs);
+    let signer = RsaKeyPair::from_pkcs8(&pem_der(RSA_2048_CA)).unwrap();
+    let mut signature = vec![0; signer.public_modulus_len()];
+    signer
+        .sign(&RSA_PSS_SHA256, &SystemRandom::new(), &tbs, &mut signature)
+        .unwrap();
+    let bits = tlv(TAG_BIT_STRING, &[&[0][..], &signature].concat());
+    let der = sequence(&[&tbs, &algorithm, &bits]);
+    let cert = format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        base64::engine::general_purpose::STANDARD.encode(der)
+    );
+    assert!(matches!(
+        validate(&ca, &cert, &key),
+        Err(TrustError::ChainInvalid(_))
+    ));
+}
+
+#[test]
+fn an_anchor_webpki_cannot_use_is_never_skipped() {
+    use base64::Engine as _;
+
+    use super::super::validate_anchor;
+    let ca = ca_with_key(KeyPair::generate().unwrap());
+    let mut der = pem_der(&ca.pem);
+    // x509-parser returns the parsed certificate and trailing bytes, whereas
+    // webpki requires the entire input to be a certificate.
+    der.push(0);
+    assert!(X509Certificate::from_der(&der).is_ok());
+    let unusable = format!(
+        "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+        base64::engine::general_purpose::STANDARD.encode(der)
+    );
+    let (cert, key, _) = leaf_with_key(&ca, &KeyPair::generate().unwrap());
+    for (anchors, position) in [
+        (format!("{unusable}{}", ca.pem), 1),
+        (format!("{}{unusable}", ca.pem), 2),
+    ] {
+        let error = validate_anchor(anchors.as_bytes()).unwrap_err();
+        assert!(
+            matches!(&error, TrustError::BadAnchor(message) if message.contains(&format!("certificate {position} of 2: unusable as a trust anchor")))
+        );
+        assert!(!format!("{error} {error:?}").contains("-----BEGIN"));
+        let error = validate_material(
+            cert.as_bytes(),
+            key.as_bytes(),
+            ca.pem.as_bytes(),
+            anchors.as_bytes(),
+            NOW,
+        )
+        .unwrap_err();
+        assert!(matches!(error, TrustError::ChainInvalid(_)));
+        assert!(!format!("{error} {error:?}").contains("-----BEGIN"));
+    }
+}
+
+#[test]
+fn mldsa_signature_oid_must_match_the_issuer_parameter_set() {
+    use base64::Engine as _;
+    use rcgen::{PKCS_ML_DSA_44, PKCS_ML_DSA_65};
+
+    use super::super::validate_anchor;
+    for (alg, parameter) in [(&PKCS_ML_DSA_44, 17), (&PKCS_ML_DSA_65, 18)] {
+        let ca = ca_with_key(KeyPair::generate_for(alg).unwrap());
+        // Anchor validation checks shape, without a signature-algorithm filter.
+        validate_anchor(ca.pem.as_bytes()).unwrap();
+        let (cert, key, _) = leaf_with_key(&ca, &KeyPair::generate().unwrap());
+        let mut der = pem_der(&cert);
+        let oid = [6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, parameter];
+        let mut replacements = 0;
+        for offset in 0..=der.len() - oid.len() {
+            if der[offset..].starts_with(&oid) {
+                der[offset + oid.len() - 1] = 19;
+                replacements += 1;
+            }
+        }
+        assert_eq!(replacements, 2, "inner and outer signature identifiers");
+        let cert = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(der)
+        );
+        assert!(matches!(
+            validate(&ca, &cert, &key),
+            Err(TrustError::ChainInvalid(_))
+        ));
+    }
 }

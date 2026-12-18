@@ -20,6 +20,9 @@
 //! public point — is left to the provider, which derives it just as that
 //! backend did.
 //!
+//! ML-DSA-87 additionally accepts a PKCS#8 v1 `AlgorithmIdentifier` with absent
+//! parameters. The provider checks its seed, expanded, or combined private key.
+//!
 //! An RSA key's arithmetic is checked here too, because AWS-LC's rule for it
 //! is not the previous backend's. That backend checked that the primes
 //! multiply to the modulus, that `qInv` inverts `q` modulo `p`, and that `dP`
@@ -58,6 +61,11 @@ const RSA_ALGORITHM: &[u8] = &[
     0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
 ];
 
+/// ML-DSA-87 (2.16.840.1.101.3.4.3.19), with absent parameters.
+const ML_DSA_87_ALGORITHM: &[u8] = &[
+    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+];
+
 /// The leading octet of an uncompressed SEC 1 point.
 const UNCOMPRESSED_POINT: u8 = 0x04;
 
@@ -85,6 +93,8 @@ pub(super) enum ProfiledKey<'a> {
     EcP384 { public_key: &'a [u8] },
     /// An RSA key, carrying its integers.
     Rsa(RsaKey<'a>),
+    /// An ML-DSA-87 key whose private encoding is checked by the provider.
+    MlDsa87,
 }
 
 /// The integers of an RSA key inside the profile, each as its minimal
@@ -115,8 +125,9 @@ impl RsaKey<'_> {
 }
 
 /// Returns the key type `pkcs8` encodes if it is inside the profile, or
-/// `None` if the previous backend refused it for its encoding, its size or,
-/// for an RSA key, the relations between its values.
+/// `None` for an algorithm or encoding outside the profile, or an RSA key
+/// whose size or relations between its values are outside it. ML-DSA-87
+/// private-key contents are left to the provider.
 pub(super) fn classify(pkcs8: &[u8]) -> Option<ProfiledKey<'_>> {
     let mut info = Der::only(pkcs8, TAG_SEQUENCE)?;
     // PKCS#8 v1: a version-2 document is refused even without its public key.
@@ -140,6 +151,7 @@ pub(super) fn classify(pkcs8: &[u8]) -> Option<ProfiledKey<'_>> {
             ec_public_key(private_key, &P384).map(|p| ProfiledKey::EcP384 { public_key: p })
         }
         RSA_ALGORITHM => rsa_key(private_key).map(ProfiledKey::Rsa),
+        ML_DSA_87_ALGORITHM => Some(ProfiledKey::MlDsa87),
         _ => None,
     }
 }
