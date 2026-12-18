@@ -54,6 +54,7 @@ use aws_lc_rs::signature::{
 use base64::Engine as _;
 use rustls_pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
 use webpki::{EndEntityCert, KeyUsage};
+use x509_parser::asn1_rs::Sequence;
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::{FromDer, X509Certificate};
 use x509_parser::time::ASN1Time;
@@ -343,6 +344,10 @@ fn require_all(blocks: &[PemBlock], label: &str, role: &str) -> Result<Vec<Vec<u
 /// - the certificate permits TLS **client** authentication (clientAuth EKU);
 /// - the leaf chains to a root in the client-identity **anchor** (every root of
 ///   the current trust set), *not* to the CA bundle;
+/// - every anchor after the first, and the first if its SPKI algorithm OID is
+///   ML-DSA-87 (with any parameters), is self-signed (raw issuer equals subject,
+///   without signature verification) and carries `cA = true`; other first
+///   anchors retain their existing acceptance rules;
 /// - the CA bundle parses and is non-empty.
 ///
 /// # Errors
@@ -502,13 +507,33 @@ fn verify_chain(
         .iter()
         .enumerate()
         .map(|(index, cert)| {
-            webpki::anchor_from_trusted_cert(cert).map_err(|e| {
+            let bad = |reason: &str| {
+                TrustError::ChainInvalid(format!(
+                    "anchor certificate {} of {}: {reason}",
+                    index + 1,
+                    anchor_certs.len()
+                ))
+            };
+            let anchor = webpki::anchor_from_trusted_cert(cert).map_err(|e| {
                 TrustError::ChainInvalid(format!(
                     "anchor certificate {} of {} unusable: {e}",
                     index + 1,
                     anchor_certs.len()
                 ))
-            })
+            })?;
+            if index > 0 || anchor_has_mldsa87_key(anchor.subject_public_key_info.as_ref()) {
+                let (_, parsed) = X509Certificate::from_der(cert.as_ref())
+                    .map_err(|_| bad("not a certificate"))?;
+                if parsed.subject().as_raw() != parsed.issuer().as_raw() {
+                    return Err(bad("not self-signed"));
+                }
+                if !parsed.extensions().iter().any(|ext| {
+                    matches!(ext.parsed_extension(), ParsedExtension::BasicConstraints(bc) if bc.ca)
+                }) {
+                    return Err(bad("not a CA certificate"));
+                }
+            }
+            Ok(anchor)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let leaf_cert = CertificateDer::from(leaf_der);
@@ -530,6 +555,18 @@ fn verify_chain(
     )
     .map_err(|e| TrustError::ChainInvalid(e.to_string()))?;
     Ok(())
+}
+
+/// Reads only the `AlgorithmIdentifier` in webpki's SPKI contents, without asking
+/// x509-parser to parse the certificate or the algorithm's parameters.
+fn anchor_has_mldsa87_key(spki: &[u8]) -> bool {
+    Sequence::from_der(spki).is_ok_and(|(_, algorithm)| {
+        // This identifier is the OID-only ML_DSA_87_ALGORITHM in key_profile.
+        // Matching its complete OID TLV ignores any following parameters.
+        algorithm
+            .content
+            .starts_with(webpki::aws_lc_rs::ML_DSA_87.public_key_alg_id().as_ref())
+    })
 }
 
 /// Validates every root of the current trust set before the anchor file is written.

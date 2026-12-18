@@ -84,7 +84,7 @@ pub(crate) const ACTIVE_LINK: &str = "active";
 /// the same reason as [`ACTIVE_LINK`]: it is a name the engine parses, and only this
 /// crate parses it.
 pub(crate) const GENERATION_PREFIX: &str = "gen-";
-/// roxyd's client-identity trust-anchor snapshot basename.
+/// Basename of the file holding every root of roxyd's current client-identity trust set.
 const ROXYD_CLIENT_ANCHOR_FILE: &str = "client-anchor.pem";
 /// roxyd's client certificate basename inside a trust directory.
 const ROXYD_CERT_BASENAME: &str = "roxyd-cert.pem";
@@ -350,9 +350,9 @@ impl<'a> Layout<'a> {
         self.release_trust_dir().join(JOIN_GENERATION_FILE)
     }
 
-    /// Returns roxyd's client-identity trust-anchor snapshot,
-    /// `roxyd-tls/client-anchor.pem` (root:root 0644) — the internal CA root the
-    /// activation helper requires roxyd's staged leaf to chain to (RFC 0003 §8.3).
+    /// Returns the file holding every root of roxyd's current client-identity trust set,
+    /// `roxyd-tls/client-anchor.pem` (root:root 0644). The activation helper requires
+    /// roxyd's staged leaf to chain to one of these roots (RFC 0003 §8.3).
     #[must_use]
     pub fn roxyd_client_anchor_path(&self) -> PathBuf {
         self.roxyd_tls_dir().join(ROXYD_CLIENT_ANCHOR_FILE)
