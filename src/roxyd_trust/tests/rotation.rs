@@ -2,6 +2,8 @@
 use rcgen::{
     PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44, PKCS_ML_DSA_65, PKCS_ML_DSA_87, SignatureAlgorithm,
 };
+use rustls_pki_types::CertificateDer;
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 use super::*;
 
@@ -246,6 +248,172 @@ fn activation_installs_mldsa_and_a_leaf_under_the_second_root() {
         assert_eq!(
             std::fs::read_to_string(fx.paths.active_link().join("roxyd-cert.pem")).unwrap(),
             cert
+        );
+    }
+}
+
+fn non_ca(alg: &'static SignatureAlgorithm) -> Ca {
+    let key = KeyPair::generate_for(alg).unwrap();
+    let mut params = CertificateParams::new(Vec::new()).unwrap();
+    params.distinguished_name.push(DnType::CommonName, "non-ca");
+    let cert = params.self_signed(&key).unwrap();
+    Ca {
+        pem: cert.pem(),
+        issuer: Issuer::new(params, key),
+    }
+}
+
+/// Exercises both entry points, including preservation of an installed generation.
+fn check_anchor_activation(root: &Ca, anchors: &str, refusal: Option<(&str, &str)>) {
+    let (cert, key) = credential(root, &PKCS_ECDSA_P256_SHA256, false);
+    let result = validate(&cert, &key, &root.pem, anchors);
+    let check_error = |error: TrustError| {
+        let (position, reason) = refusal.unwrap();
+        assert!(
+            matches!(&error, TrustError::ChainInvalid(message)
+            if message.contains(position) && message.contains(reason)),
+            "{error:?}"
+        );
+        redacted(&error);
+        for text in [error.to_string(), format!("{error:?}")] {
+            for pem in [anchors, &cert, &key] {
+                assert!(!text.contains(pem.lines().nth(1).unwrap()));
+            }
+        }
+    };
+    if refusal.is_some() {
+        check_error(result.unwrap_err());
+    } else {
+        result.unwrap();
+    }
+
+    let fx = fixture();
+    stage_valid(&fx);
+    activate_with_paths(&fx.paths).unwrap();
+    let installed = std::fs::read(fx.paths.active_link().join("roxyd-cert.pem")).unwrap();
+    let (cert, key) = credential(root, &PKCS_ECDSA_P256_SHA256, true);
+    std::fs::write(&fx.paths.anchor, anchors).unwrap();
+    std::fs::write(&fx.paths.staging_cert, &cert).unwrap();
+    std::fs::write(&fx.paths.staging_key, key).unwrap();
+    std::fs::write(&fx.paths.staging_ca, &root.pem).unwrap();
+    let result = activate_with_paths(&fx.paths);
+    if refusal.is_some() {
+        check_error(result.unwrap_err());
+        assert_eq!(active_target(&fx), "gen-1");
+        assert!(!fx.paths.generation_dir(2).exists());
+        assert!(!fx.paths.tls_dir.join("gen-2.tmp").exists());
+        assert_eq!(
+            std::fs::read(fx.paths.active_link().join("roxyd-cert.pem")).unwrap(),
+            installed
+        );
+    } else {
+        assert_eq!(
+            result.unwrap(),
+            Activation {
+                generation: 2,
+                changed: true
+            }
+        );
+        assert_eq!(active_target(&fx), "gen-2");
+        assert_eq!(
+            std::fs::read_to_string(fx.paths.active_link().join("roxyd-cert.pem")).unwrap(),
+            cert
+        );
+    }
+}
+
+#[test]
+fn later_anchors_fail_closed_for_both_algorithms_even_when_unused() {
+    let root = ca(&PKCS_ECDSA_P256_SHA256, "valid", None);
+    for alg in [&PKCS_ECDSA_P256_SHA256, &PKCS_ML_DSA_87] {
+        let issued = ca(alg, "issued", Some(&root));
+        let not_ca = non_ca(alg);
+        for (invalid, reason) in [(&issued, "not self-signed"), (&not_ca, "not a CA")] {
+            let anchors = format!("{}{}", root.pem, invalid.pem);
+            for signer in [&root, invalid] {
+                check_anchor_activation(
+                    signer,
+                    &anchors,
+                    Some(("anchor certificate 2 of 2", reason)),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn first_anchor_shape_checks_preserve_classical_compatibility() {
+    let root = ca(&PKCS_ECDSA_P256_SHA256, "valid", None);
+    for (alg, mldsa) in [(&PKCS_ECDSA_P256_SHA256, false), (&PKCS_ML_DSA_87, true)] {
+        let issued = ca(alg, "issued", Some(&root));
+        let not_ca = non_ca(alg);
+        for (invalid, reason) in [(&issued, "not self-signed"), (&not_ca, "not a CA")] {
+            check_anchor_activation(
+                invalid,
+                &invalid.pem,
+                mldsa.then_some(("anchor certificate 1 of 1", reason)),
+            );
+            let anchors = format!("{}{}", invalid.pem, root.pem);
+            for signer in [invalid, &root] {
+                check_anchor_activation(
+                    signer,
+                    &anchors,
+                    mldsa.then_some(("anchor certificate 1 of 2", reason)),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn first_anchor_oid_detection_ignores_parameters() {
+    use super::super::anchor_has_mldsa87_key;
+
+    let oid = webpki::aws_lc_rs::ML_DSA_87.public_key_alg_id();
+    for parameters in [&[][..], &[5, 0][..], &[0xff][..]] {
+        let mut spki = vec![
+            0x30,
+            u8::try_from(oid.as_ref().len() + parameters.len()).unwrap(),
+        ];
+        spki.extend_from_slice(oid.as_ref());
+        spki.extend_from_slice(parameters);
+        // SPKI contents start with AlgorithmIdentifier; the public key is irrelevant.
+        spki.extend_from_slice(&[3, 1, 0]);
+        assert!(anchor_has_mldsa87_key(&spki));
+    }
+    assert!(!anchor_has_mldsa87_key(&[0x30, 3, 6, 1, 42]));
+}
+
+#[test]
+fn unparseable_anchor_is_checked_only_where_required() {
+    use base64::Engine as _;
+
+    let valid = ca(&PKCS_ECDSA_P256_SHA256, "valid", None);
+    for (alg, mldsa) in [(&PKCS_ECDSA_P256_SHA256, false), (&PKCS_ML_DSA_87, true)] {
+        let root = ca(alg, "root", None);
+        let mut der = parse_pem_strict(root.pem.as_bytes(), "anchor")
+            .unwrap()
+            .remove(0)
+            .der;
+        // webpki does not parse a trust anchor's validity, but x509-parser does.
+        let offset = der.windows(2).position(|w| w == [0x17, 13]).unwrap();
+        der[offset + 4..offset + 6].copy_from_slice(b"99");
+        assert!(X509Certificate::from_der(&der).is_err());
+        let cert = CertificateDer::from(der.as_slice());
+        webpki::anchor_from_trusted_cert(&cert).unwrap();
+        let invalid = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&der)
+        );
+        check_anchor_activation(
+            &root,
+            &invalid,
+            mldsa.then_some(("anchor certificate 1 of 1", "not a certificate")),
+        );
+        check_anchor_activation(
+            &valid,
+            &format!("{}{invalid}", valid.pem),
+            Some(("anchor certificate 2 of 2", "not a certificate")),
         );
     }
 }
