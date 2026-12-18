@@ -3,13 +3,26 @@ use rcgen::{
     PKCS_ECDSA_P256_SHA256, PKCS_ML_DSA_44, PKCS_ML_DSA_65, PKCS_ML_DSA_87, SignatureAlgorithm,
 };
 use rustls_pki_types::CertificateDer;
-use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::{
+    asn1_rs::{Any, Class, Sequence, Tag},
+    prelude::{FromDer, X509Certificate},
+};
 
 use super::*;
 
 fn ca(alg: &'static SignatureAlgorithm, name: &str, parent: Option<&Ca>) -> Ca {
+    ca_with_serial(alg, name, parent, None)
+}
+
+fn ca_with_serial(
+    alg: &'static SignatureAlgorithm,
+    name: &str,
+    parent: Option<&Ca>,
+    serial: Option<rcgen::SerialNumber>,
+) -> Ca {
     let key = KeyPair::generate_for(alg).unwrap();
     let mut params = CertificateParams::new(Vec::new()).unwrap();
+    params.serial_number = serial;
     params.distinguished_name.push(DnType::CommonName, name);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let cert = match parent {
@@ -447,20 +460,50 @@ fn leaf_errors_precede_new_anchor_shape_errors() {
     }
 }
 
+// Returns the offset of notBefore's contents, after checking its encoding.
+fn not_before_offset(der: &[u8]) -> usize {
+    let (_, certificate) = Sequence::from_der(der).unwrap();
+    let (_, tbs) = Sequence::from_der(&certificate.content).unwrap();
+    let (mut fields, version) = Any::from_der(&tbs.content).unwrap();
+    assert_eq!(version.class(), Class::ContextSpecific);
+    assert_eq!(version.tag(), Tag(0));
+    // Skip serialNumber, signature, and issuer.
+    for tag in [Tag::Integer, Tag::Sequence, Tag::Sequence] {
+        let (rest, field) = Any::from_der(fields).unwrap();
+        assert_eq!(field.tag(), tag);
+        fields = rest;
+    }
+    let (_, validity) = Sequence::from_der(fields).unwrap();
+    let (_, not_before) = Any::from_der(&validity.content).unwrap();
+    assert_eq!(not_before.tag(), Tag::UtcTime);
+    assert_eq!(not_before.data.len(), 13);
+    not_before.data.as_ptr().addr() - der.as_ptr().addr()
+}
+
 #[test]
 fn unparseable_anchor_is_checked_only_where_required() {
     use base64::Engine as _;
 
     let valid = ca(&PKCS_ECDSA_P256_SHA256, "valid", None);
     for (alg, mldsa) in [(&PKCS_ECDSA_P256_SHA256, false), (&PKCS_ML_DSA_87, true)] {
-        let root = ca(alg, "root", None);
+        // The old byte search matched this serial number before validity.
+        let root = ca_with_serial(
+            alg,
+            "root",
+            None,
+            Some(rcgen::SerialNumber::from_slice(&[0x17, 0x0d])),
+        );
         let mut der = parse_pem_strict(root.pem.as_bytes(), "anchor")
             .unwrap()
             .remove(0)
             .der;
         // webpki does not parse a trust anchor's validity, but x509-parser does.
-        let offset = der.windows(2).position(|w| w == [0x17, 13]).unwrap();
-        der[offset + 4..offset + 6].copy_from_slice(b"99");
+        let (_, parsed) = X509Certificate::from_der(&der).unwrap();
+        assert_eq!(parsed.raw_serial(), &[0x17, 0x0d]);
+        let offset = not_before_offset(&der);
+        assert!(der.windows(2).position(|w| w == [0x17, 0x0d]).unwrap() < offset - 2);
+        assert_eq!(der.get(offset + 2..offset + 4).unwrap(), b"01");
+        der[offset + 2..offset + 4].copy_from_slice(b"99");
         assert!(X509Certificate::from_der(&der).is_err());
         let cert = CertificateDer::from(der.as_slice());
         webpki::anchor_from_trusted_cert(&cert).unwrap();
