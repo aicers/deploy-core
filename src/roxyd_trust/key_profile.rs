@@ -394,7 +394,17 @@ impl<'a> Der<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Der, bit_len, exponent_in_profile, nonnegative_integer, small_integer};
+    use super::{
+        Der, ML_DSA_87_ALGORITHM, bit_len, exponent_in_profile, nonnegative_integer, small_integer,
+    };
+
+    #[test]
+    fn mldsa87_algorithm_matches_webpki_identifier() {
+        assert_eq!(
+            webpki::aws_lc_rs::ML_DSA_87.public_key_alg_id().as_ref(),
+            ML_DSA_87_ALGORITHM,
+        );
+    }
 
     fn read_one(input: &[u8]) -> Option<(u8, Vec<u8>)> {
         let mut der = Der { rest: input };

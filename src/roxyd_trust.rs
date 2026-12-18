@@ -561,7 +561,8 @@ fn verify_chain(
 /// x509-parser to parse the certificate or the algorithm's parameters.
 fn anchor_has_mldsa87_key(spki: &[u8]) -> bool {
     Sequence::from_der(spki).is_ok_and(|(_, algorithm)| {
-        // This identifier is the OID-only ML_DSA_87_ALGORITHM in key_profile.
+        // key_profile::tests::mldsa87_algorithm_matches_webpki_identifier ties
+        // this identifier to the OID-only ML_DSA_87_ALGORITHM.
         // Matching its complete OID TLV ignores any following parameters.
         algorithm
             .content
