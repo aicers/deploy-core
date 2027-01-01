@@ -4,6 +4,17 @@ This file documents recent notable changes to this project. The format of this
 file is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0](https://github.com/aicers/deploy-core/compare/0.13.2...0.14.0) - 2027-01-01
+
+### Added
+
+- [**breaking**] expose channel termination status and stderr tails ([#270](https://github.com/aicers/deploy-core/pull/270))
+
+### Other
+
+- update shared instruction blocks to 0.7.4 ([#267](https://github.com/aicers/deploy-core/pull/267))
+- verify ML-DSA-87 anchor OIDs and stabilize validity corruption ([#264](https://github.com/aicers/deploy-core/pull/264))
+
 ## [0.13.2](https://github.com/aicers/deploy-core/compare/0.13.1...0.13.2) - 2026-12-18
 
 ### Fixed
