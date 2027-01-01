@@ -10509,6 +10509,7 @@ exec "$@"
         /// [`Executor::open_channel`] on every pair that implements it.
         mod channels {
             use std::io::{Read, Write};
+            use std::os::unix::process::ExitStatusExt;
             use std::path::{Path, PathBuf};
             use std::time::{Duration, Instant};
 
@@ -10613,6 +10614,76 @@ exec "$@"
                 }
             }
 
+            /// Awaits the transport's exit without waiting for its stderr.
+            fn await_finished(channel: &mut Channel) {
+                let deadline = Instant::now() + REAP_WAIT;
+                while !channel.is_finished().expect("query the transport") {
+                    assert!(Instant::now() < deadline, "the transport did not exit");
+                    std::thread::yield_now();
+                }
+            }
+
+            #[test]
+            fn status_probes_are_repeatable_nonblocking_and_preserve_the_exit_on_every_pair() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                for (label, exec, identity) in every_pair(&dir) {
+                    let mut exits = Vec::new();
+                    for probe in [false, true] {
+                        let mut channel = exec
+                            .open_channel(
+                                identity,
+                                "/bin/sh",
+                                &["-c", "/bin/cat; printf err >&2; exit 17"],
+                                ROOMY,
+                            )
+                            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                        if probe {
+                            let started = Instant::now();
+                            for _ in 0..2 {
+                                assert!(!channel.is_finished().expect("still waiting for input"));
+                            }
+                            assert!(started.elapsed() < Duration::from_secs(1), "{label}");
+                        }
+                        assert_eq!(echo(&mut channel, b"frame"), b"frame", "{label}");
+                        if probe {
+                            await_finished(&mut channel);
+                            let started = Instant::now();
+                            for _ in 0..2 {
+                                assert!(channel.is_finished().expect("already ended"));
+                            }
+                            assert!(started.elapsed() < Duration::from_secs(1), "{label}");
+                        }
+                        exits.push(channel.wait().expect("wait"));
+                    }
+                    assert_eq!(exits.first(), exits.get(1), "{label}");
+                    assert_eq!(exits.first().expect("two exits").code, Some(17));
+                }
+            }
+
+            #[test]
+            fn the_stderr_tail_is_independent_of_the_prefix_limit_on_every_pair() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                for (label, exec, identity) in every_pair(&dir) {
+                    for max_stderr in [0, 4, 2048] {
+                        let channel = exec
+                            .open_channel(
+                                identity,
+                                "/bin/sh",
+                                &["-c", "printf first >&2; /usr/bin/head -c 2048 /dev/zero >&2; printf last >&2"],
+                                ChannelLimits { max_stderr, ..ROOMY },
+                            )
+                            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                        let exit = channel.wait().expect("wait");
+                        let mut stream = b"first".to_vec();
+                        stream.extend_from_slice(&[0; 2048]);
+                        stream.extend_from_slice(b"last");
+                        assert_eq!(exit.stderr, stream[..max_stderr], "{label}");
+                        assert_eq!(exit.stderr_tail, stream[stream.len() - 1024..], "{label}");
+                        assert!(exit.stderr_truncated, "{label}");
+                    }
+                }
+            }
+
             #[test]
             fn bytes_pass_verbatim_both_ways_on_every_pair() {
                 let dir = tempfile::tempdir().expect("tempdir");
@@ -10646,7 +10717,8 @@ exec "$@"
                     ..ROOMY
                 };
                 let input = pattern(ECHO_LEN);
-                let flood = "/usr/bin/head -c 1048576 /dev/zero >&2 & /bin/cat; wait";
+                let flood =
+                    "/usr/bin/head -c 1048576 /dev/zero >&2 & /bin/cat; wait; printf last >&2";
                 for (label, exec, identity) in every_pair(&dir) {
                     let mut channel = exec
                         .open_channel(identity, "/bin/sh", &["-c", flood], limits)
@@ -10658,6 +10730,9 @@ exec "$@"
                         .unwrap_or_else(|error| panic!("{label}: {error:?}"));
                     assert_eq!(exit.code, Some(0), "{label}");
                     assert_eq!(exit.stderr, vec![0; KEPT], "{label}");
+                    let mut tail = vec![0; 1020];
+                    tail.extend_from_slice(b"last");
+                    assert_eq!(exit.stderr_tail, tail, "{label}");
                     assert!(exit.stderr_truncated, "{label}");
                 }
             }
@@ -10676,6 +10751,8 @@ exec "$@"
                             .wait()
                             .unwrap_or_else(|error| panic!("{label} {code}: {error:?}"));
                         assert_eq!(exit.code, Some(code), "{label}");
+                        assert_eq!(exit.signal, None, "{label}");
+                        assert_eq!(exit.stderr_tail, b"err", "{label}");
                         assert_eq!(
                             exit.stderr, b"err",
                             "{label}: neither the sentinel nor the exit-status line"
@@ -10701,24 +10778,23 @@ exec "$@"
 
             #[test]
             fn a_local_transport_ended_by_a_signal_has_no_code() {
-                // Locally the stub `sudo` execs its way to the command, so the
-                // signal ends the local transport process itself. Over SSH the
-                // remote shell reports the signalled command's status as a code.
+                // The sudo stand-in execs the command; the SSH wrapper reports
+                // a signalled remote command as a numeric exit code.
                 let dir = tempfile::tempdir().expect("tempdir");
-                for (label, exec, identity) in every_pair(&dir) {
-                    let mut channel = exec
-                        .open_channel(identity, "/bin/sh", &["-c", "kill -9 $$"], ROOMY)
-                        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
-                    assert!(read_out(&mut channel).is_empty(), "{label}");
-                    let exit = channel
-                        .wait()
-                        .unwrap_or_else(|error| panic!("{label}: {error:?}"));
-                    let expected = if label.starts_with("local") {
-                        None
-                    } else {
-                        Some(128 + 9)
-                    };
-                    assert_eq!(exit.code, expected, "{label}");
+                for signal in [9, 15] {
+                    let script = format!("kill -{signal} $$");
+                    for (label, exec, identity) in every_pair(&dir) {
+                        let mut channel = exec
+                            .open_channel(identity, "/bin/sh", &["-c", &script], ROOMY)
+                            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                        assert!(read_out(&mut channel).is_empty(), "{label}");
+                        let exit = channel
+                            .wait()
+                            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                        let local = label.starts_with("local");
+                        assert_eq!(exit.code, (!local).then_some(128 + signal), "{label}");
+                        assert_eq!(exit.signal, local.then_some(signal), "{label}");
+                    }
                 }
             }
 
@@ -11273,6 +11349,7 @@ exec "$@"
                 let exit = channel.wait().expect("wait");
                 assert_eq!(exit.code, Some(0));
                 assert!(exit.stderr.is_empty(), "{:?}", exit.stderr.len());
+                assert!(exit.stderr_tail.is_empty(), "{:?}", exit.stderr_tail);
 
                 let past_limit =
                     flooding_then_granting("past-limit-sudo", TRANSPORT_STDERR_LIMIT + 1);
@@ -11322,8 +11399,10 @@ exec "$@"
                 assert_eq!(echo(&mut channel, b"frame"), b"frame");
                 let error = channel.wait().expect_err("no exit-status line");
                 assert!(
-                    matches!(&error, ChannelError::ExitUnknown { host, reason }
-                        if host == "mgmt" && reason.contains("closed")),
+                    matches!(&error, ChannelError::ExitUnknown { host, reason, transport_status, stderr_tail, .. }
+                        if host == "mgmt" && reason.contains("closed")
+                            && transport_status.code() == Some(255)
+                            && stderr_tail == b"Connection to 10.0.0.10 closed.\n"),
                     "got {error:?}"
                 );
             }
@@ -11339,7 +11418,8 @@ exec "$@"
                     &format!(
                         "#!/bin/sh\nprintf '%s' '{SUDO_OK_SENTINEL}' >&2\n\
                          IFS= read -r handoff\n\
-                         /bin/cat\nprintf '\\n{RC_MARKER}0\\n' >&2\nexit 255\n"
+                         /bin/cat\n/usr/bin/head -c 2048 /dev/zero >&2\n\
+                         printf 'last\\n{RC_MARKER}0\\n' >&2\nexit 255\n"
                     ),
                 );
                 let config = crate::transport::Ssh {
@@ -11364,8 +11444,11 @@ exec "$@"
                     .wait()
                     .expect_err("a failed ssh delivered no exit-status line");
                 assert!(
-                    matches!(&error, ChannelError::ExitUnknown { host, reason }
-                        if host == "mgmt" && reason.contains("255")),
+                    matches!(&error, ChannelError::ExitUnknown { host, reason, transport_status, stderr_tail, .. }
+                        if host == "mgmt" && reason.contains("255")
+                            && transport_status.code() == Some(255)
+                            && stderr_tail.len() == 1024 && stderr_tail.ends_with(b"last")
+                            && stderr_tail[..1020].iter().all(|byte| *byte == 0)),
                     "got {error:?}"
                 );
             }
@@ -11382,7 +11465,7 @@ exec "$@"
                     for (index, (label, exec, identity)) in every_pair(&dir).into_iter().enumerate()
                     {
                         let pid_file = dir.path().join(format!("{how}-{index}"));
-                        let channel = exec
+                        let mut channel = exec
                             .open_channel(
                                 identity,
                                 "/bin/sh",
@@ -11392,6 +11475,7 @@ exec "$@"
                             .unwrap_or_else(|error| panic!("{label}: {error:?}"));
                         let command = recorded_pid(&pid_file);
                         let transport = pid(&channel.transport_pid().to_string());
+                        assert!(!channel.is_finished().expect("query a running transport"));
                         match how {
                             "kill" => channel
                                 .kill()
@@ -11409,39 +11493,159 @@ exec "$@"
 
             #[test]
             fn wait_gives_stderr_a_grace_when_a_descendant_holds_it() {
-                // A descendant that outlives the command keeps stderr open;
-                // `wait` returns once the grace passes, and says so.
+                let exec = LocalExecutor::new("seat", SudoAuth::NonInteractive);
+                for grace in [Duration::from_secs(5), Duration::from_millis(200)] {
+                    let mut channel = exec
+                        .open_channel(
+                            Identity::Operator,
+                            "/bin/sh",
+                            &[
+                                "-c",
+                                "printf err >&2; /bin/sleep 300 >/dev/null & echo $!; exit 4",
+                            ],
+                            ROOMY,
+                        )
+                        .expect("open");
+                    let descendant = pid(std::str::from_utf8(&read_out(&mut channel))
+                        .expect("pid")
+                        .trim());
+                    await_finished(&mut channel);
+                    assert!(channel.is_finished().expect("ended with stderr still open"));
+                    let started = Instant::now();
+                    let result = if grace == Duration::from_secs(5) {
+                        channel.wait()
+                    } else {
+                        channel.wait_with_stderr_grace(grace)
+                    };
+                    let elapsed = started.elapsed();
+                    let held_open = rustix::process::test_kill_process(descendant).is_ok();
+                    let _ =
+                        rustix::process::kill_process(descendant, rustix::process::Signal::KILL);
+                    assert_gone("the descendant", descendant);
+                    let exit = result.expect("wait");
+                    assert!(held_open, "the descendant still held stderr open");
+                    assert_eq!(exit.code, Some(4));
+                    assert_eq!(exit.signal, None);
+                    assert_eq!(exit.stderr, b"err");
+                    assert_eq!(exit.stderr_tail, b"err");
+                    assert!(exit.stderr_truncated, "the stream had not ended");
+                    assert!(
+                        elapsed >= grace && elapsed < grace + Duration::from_secs(2),
+                        "waited {elapsed:?} with grace {grace:?}"
+                    );
+                }
+            }
+
+            #[test]
+            fn a_signalled_ssh_reports_its_transport_status_and_own_stderr_tail() {
                 let dir = tempfile::tempdir().expect("tempdir");
-                let exec = LocalExecutor::new("seat", SudoAuth::NonInteractive)
-                    .with_sudo_bin(descending_sudo(dir.path()));
-                let pid_file = dir.path().join("descendant");
-                let started = Instant::now();
-                let channel = exec
-                    .open_channel(
-                        Identity::Operator,
-                        "/bin/sh",
-                        &[
-                            "-c",
-                            "printf err >&2; /bin/sleep 8 >/dev/null & echo \"$!\" > \"$1\"; exit 4",
-                            "sh",
-                            &pid_file.to_string_lossy(),
-                        ],
-                        ROOMY,
+                for signal in [9, 15] {
+                    let stub = write_script(
+                        dir.path(),
+                        "signalled-ssh",
+                        &format!(
+                            "#!/bin/sh\nprintf 'preamble%s' '{SUDO_OK_SENTINEL}' >&2\n\
+                             IFS= read -r handoff\n/bin/cat\nprintf diagnostic >&2\nkill -{signal} $$\n"
+                        ),
+                    );
+                    let exec = ssh_with(
+                        dir.path(),
+                        &descending_sudo(dir.path()),
+                        SudoAuth::NonInteractive,
                     )
-                    .expect("open");
-                let exit = channel.wait().expect("wait");
-                let elapsed = started.elapsed();
-                // The descendant is this test's to stop, not left to run out.
-                let descendant = recorded_pid(&pid_file);
-                let _ = rustix::process::kill_process(descendant, rustix::process::Signal::KILL);
-                assert_gone("the descendant", descendant);
-                assert_eq!(exit.code, Some(4));
-                assert_eq!(exit.stderr, b"err");
-                assert!(exit.stderr_truncated, "the stream had not ended");
-                assert!(
-                    elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(8),
-                    "waited {elapsed:?}"
+                    .with_ssh_bin(stub.clone());
+                    let mut channel = exec
+                        .open_channel(
+                            Identity::Operator,
+                            "/bin/cat",
+                            &[],
+                            ChannelLimits {
+                                max_stderr: 0,
+                                ..ROOMY
+                            },
+                        )
+                        .expect("open");
+                    assert_eq!(echo(&mut channel, b"frame"), b"frame");
+                    let error = channel.wait().expect_err("ssh was signalled");
+                    let ChannelError::ExitUnknown {
+                        transport_status,
+                        stderr_tail,
+                        reason,
+                        ..
+                    } = error
+                    else {
+                        panic!("expected ExitUnknown, got {error:?}");
+                    };
+                    assert_eq!(transport_status.code(), None);
+                    assert_eq!(transport_status.signal(), Some(signal));
+                    assert_eq!(stderr_tail, b"diagnostic");
+                    assert_eq!(
+                        reason,
+                        format!(
+                            "`{}` exited ({transport_status}) without reporting the remote exit status; standard error ended with: diagnostic",
+                            stub.display()
+                        )
+                    );
+                }
+            }
+
+            #[test]
+            fn an_unknown_exit_names_the_stderr_grace_and_preserves_the_default_reason() {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let stub = write_script(
+                    dir.path(),
+                    "stderr-held-ssh",
+                    &format!(
+                        "#!/bin/sh\nprintf 'preamble%s' '{SUDO_OK_SENTINEL}' >&2\n\
+                         IFS= read -r handoff\nprintf diagnostic >&2\n\
+                         /bin/sleep 300 >/dev/null & echo $!\nexit 255\n"
+                    ),
                 );
+                let exec = ssh_with(
+                    dir.path(),
+                    &descending_sudo(dir.path()),
+                    SudoAuth::NonInteractive,
+                )
+                .with_ssh_bin(stub.clone());
+                for (grace, text) in [
+                    (Duration::from_secs(5), "5 seconds"),
+                    (Duration::from_millis(200), "200ms"),
+                ] {
+                    let mut channel = exec
+                        .open_channel(Identity::Operator, "/bin/cat", &[], ROOMY)
+                        .expect("open");
+                    let descendant = pid(std::str::from_utf8(&read_out(&mut channel))
+                        .expect("pid")
+                        .trim());
+                    await_finished(&mut channel);
+                    let result = if grace == Duration::from_secs(5) {
+                        channel.wait()
+                    } else {
+                        channel.wait_with_stderr_grace(grace)
+                    };
+                    let _ =
+                        rustix::process::kill_process(descendant, rustix::process::Signal::KILL);
+                    assert_gone("the descendant", descendant);
+                    let error = result.expect_err("the wrapper did not report");
+                    let ChannelError::ExitUnknown {
+                        transport_status,
+                        stderr_tail,
+                        reason,
+                        ..
+                    } = error
+                    else {
+                        panic!("expected ExitUnknown, got {error:?}");
+                    };
+                    assert_eq!(transport_status.code(), Some(255));
+                    assert_eq!(stderr_tail, b"diagnostic");
+                    assert_eq!(
+                        reason,
+                        format!(
+                            "`{}` exited ({transport_status}) without reporting the remote exit status; standard error had not ended {text} later with: diagnostic",
+                            stub.display()
+                        )
+                    );
+                }
             }
 
             #[test]

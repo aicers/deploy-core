@@ -19,7 +19,8 @@
 //! [`bounded`]: super::bounded
 
 use std::io::{ErrorKind, PipeReader, PipeWriter, Read, Write};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -52,6 +53,9 @@ const READ_CHUNK: usize = 8192;
 /// wrapper's exit-status line. Far more than the line itself needs, so that
 /// the end of the stream can also explain a missing line.
 const STATUS_HOLD: usize = 512;
+/// Bytes kept from the end of the command's standard error, independently of
+/// the caller's limit on its start.
+const STDERR_TAIL: usize = 1024;
 
 /// The bounds one [`Executor::open_channel`](super::Executor::open_channel)
 /// call opens under.
@@ -67,7 +71,8 @@ pub struct ChannelLimits {
     /// the spawn itself and this is unused.
     pub elevation_timeout: Duration,
     /// How many bytes of the command's own standard error are kept for
-    /// [`ChannelExit::stderr`]. The rest is read and discarded.
+    /// [`ChannelExit::stderr`]. The rest is read and discarded apart from
+    /// [`ChannelExit::stderr_tail`].
     pub max_stderr: usize,
 }
 
@@ -84,13 +89,22 @@ pub struct ChannelExit {
     /// [`LocalExecutor`]: super::LocalExecutor
     /// [`SshExecutor`]: super::SshExecutor
     pub code: Option<i32>,
+    /// The signal that ended the local transport process when [`Self::code`]
+    /// is `None`. Over SSH a signalled remote command has an exit code instead.
+    pub signal: Option<i32>,
     /// At most [`ChannelLimits::max_stderr`] bytes of the command's own
     /// standard error, from its start: nothing the transport wrote before the
     /// command started, and not the SSH exit-status line.
     pub stderr: Vec<u8>,
+    /// The last at most 1,024 bytes of the same stream as [`Self::stderr`],
+    /// after removing the SSH exit-status line, independently of
+    /// [`ChannelLimits::max_stderr`]. Its first line may be cut. It can hold
+    /// a secret the command wrote; the caller decides what to show.
+    pub stderr_tail: Vec<u8>,
     /// Whether standard error held more than [`ChannelExit::stderr`] keeps —
     /// bytes past [`ChannelLimits::max_stderr`] were discarded, or the stream
-    /// had not ended within 5 seconds of the transport exiting.
+    /// had not ended within the standard error grace after the transport
+    /// exited (see [`Channel::wait_with_stderr_grace`]).
     pub stderr_truncated: bool,
 }
 
@@ -140,6 +154,16 @@ pub enum ChannelError {
         host: String,
         /// Why, with the end of what the transport wrote on standard error.
         reason: String,
+        /// The local transport process's exit status, including its signal
+        /// when it was ended by one.
+        transport_status: ExitStatus,
+        /// The last at most 1,024 bytes of standard error after the command
+        /// started, with a complete trailing SSH exit-status line removed,
+        /// independently of [`ChannelLimits::max_stderr`]. Its first line
+        /// may be cut. It can hold a secret the command wrote; the caller
+        /// decides what to show. What SSH writes after the command starts
+        /// cannot be distinguished from the command's own output.
+        stderr_tail: Vec<u8>,
     },
     /// The executor does not implement
     /// [`Executor::open_channel`](super::Executor::open_channel).
@@ -647,6 +671,20 @@ impl Channel {
         self.stdout.take()
     }
 
+    /// Returns whether the local transport process has ended, without blocking.
+    ///
+    /// This can be called repeatedly and preserves the status for
+    /// [`Self::wait`]. A descendant may still hold standard error open even
+    /// when this returns `true`. Dropping the channel still kills and reaps
+    /// a transport that is running.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the transport's status cannot be queried.
+    pub fn is_finished(&mut self) -> std::io::Result<bool> {
+        self.child.try_wait().map(|status| status.is_some())
+    }
+
     /// Waits for the command to end and returns how it ended.
     ///
     /// Standard input is closed first if it was never taken. The local
@@ -666,7 +704,23 @@ impl Channel {
     /// its exit-status line, or when `ssh` itself exited unsuccessfully — the
     /// wrapper exits zero once it reports, so a line then is not its — and [`ExecutorError::Spawn`] when waiting for the
     /// transport or reading standard error fails.
-    pub fn wait(mut self) -> Result<ChannelExit, ChannelError> {
+    pub fn wait(self) -> Result<ChannelExit, ChannelError> {
+        self.wait_with_stderr_grace(STDERR_GRACE)
+    }
+
+    /// Waits for the command to end, giving standard error `grace` to end too.
+    ///
+    /// This behaves as [`Self::wait`], but waits for standard error for at
+    /// most `grace` after the local transport process has ended. A descendant
+    /// may hold that stream open; if the grace expires,
+    /// [`ChannelExit::stderr_truncated`] is set. [`Self::wait`] uses 5 seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChannelError::ExitUnknown`] if SSH did not deliver the remote
+    /// exit status, and [`ExecutorError::Spawn`] if waiting for the transport
+    /// or reading standard error fails.
+    pub fn wait_with_stderr_grace(mut self, grace: Duration) -> Result<ChannelExit, ChannelError> {
         self.stdin = None;
         let status = match self.child.wait() {
             Ok(status) => status,
@@ -675,7 +729,7 @@ impl Channel {
         };
         self.ended = true;
         let drained = self
-            .stop_drain(STDERR_GRACE)
+            .stop_drain(grace)
             .map_err(|source| spawn_failed(&self.program, source))?;
         let code = match (&self.remote_host, drained.remote_code) {
             (None, _) => status.code(),
@@ -685,9 +739,11 @@ impl Channel {
             (Some(_), Some(code)) if status.success() => Some(code),
             (Some(host), remote_code) => {
                 let ending = if drained.ended {
-                    "standard error ended"
+                    "standard error ended".to_string()
+                } else if grace == STDERR_GRACE {
+                    "standard error had not ended 5 seconds later".to_string()
                 } else {
-                    "standard error had not ended 5 seconds later"
+                    format!("standard error had not ended {grace:?} later")
                 };
                 let missing = if remote_code.is_some() {
                     "after standard error ended on an exit-status line the wrapper did not \
@@ -702,12 +758,20 @@ impl Channel {
                         self.program,
                         String::from_utf8_lossy(&drained.tail).trim()
                     ),
+                    transport_status: status,
+                    stderr_tail: drained.stderr_tail,
                 });
             }
         };
         Ok(ChannelExit {
             code,
+            signal: if code.is_none() {
+                status.signal()
+            } else {
+                None
+            },
             stderr: drained.stderr,
+            stderr_tail: drained.stderr_tail,
             stderr_truncated: drained.truncated || !drained.ended,
         })
     }
@@ -809,6 +873,8 @@ impl Drain {
 struct Drained {
     /// The command's own standard error, held to its limit.
     stderr: Vec<u8>,
+    /// The end of the command's own standard error, without the status line.
+    stderr_tail: Vec<u8>,
     /// Whether bytes past the limit were discarded.
     truncated: bool,
     /// Whether standard error reached its end, rather than the drain being
@@ -858,6 +924,7 @@ fn drain(mut stderr: ChildStderr, asleep: &PipeReader, mut sink: Sink) -> std::i
 struct Sink {
     max: usize,
     kept: Vec<u8>,
+    tail: Vec<u8>,
     truncated: bool,
     hold: usize,
     held: Vec<u8>,
@@ -868,6 +935,7 @@ impl Sink {
         Self {
             max,
             kept: Vec::new(),
+            tail: Vec::new(),
             truncated: false,
             hold,
             held: Vec::new(),
@@ -889,6 +957,15 @@ impl Sink {
     }
 
     fn keep_bytes(&mut self, bytes: &[u8]) {
+        if bytes.len() >= STDERR_TAIL {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(bytes.get(bytes.len() - STDERR_TAIL..).unwrap_or_default());
+        } else {
+            let excess = (self.tail.len() + bytes.len()).saturating_sub(STDERR_TAIL);
+            self.tail.drain(..excess);
+            self.tail.extend_from_slice(bytes);
+        }
         let room = self.max.saturating_sub(self.kept.len());
         let (kept, discarded) = bytes.split_at(room.min(bytes.len()));
         self.kept.extend_from_slice(kept);
@@ -906,6 +983,7 @@ impl Sink {
         self.keep_bytes(own);
         Drained {
             stderr: self.kept,
+            stderr_tail: self.tail,
             truncated: self.truncated,
             ended,
             remote_code,
@@ -938,8 +1016,8 @@ fn split_status_line(tail: &[u8]) -> Option<(usize, i32)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        RC_MARKER, SUDO_OK_SENTINEL, Settled, Sink, StartScript, TRANSPORT_STDERR_LIMIT, judge,
-        split_status_line,
+        RC_MARKER, STATUS_HOLD, STDERR_TAIL, SUDO_OK_SENTINEL, Settled, Sink, StartScript,
+        TRANSPORT_STDERR_LIMIT, judge, split_status_line,
     };
 
     #[test]
@@ -1034,5 +1112,62 @@ mod tests {
         let drained = sink.finish(true);
         assert_eq!(drained.stderr, b"ab");
         assert!(!drained.truncated, "reaching the limit is not passing it");
+    }
+
+    #[test]
+    fn a_sink_keeps_the_prefix_and_tail_independently_at_each_boundary() {
+        for len in [0, 1, 3, 4, 5, 511, 512, 513, 1023, 1024, 1025, 4096] {
+            let own: Vec<u8> = (0..=u8::MAX).cycle().take(len).collect();
+            for max in [0, 1, 4, 1024, 2048] {
+                for hold in [0, STATUS_HOLD] {
+                    for status in [false, true] {
+                        if status && hold == 0 {
+                            continue;
+                        }
+                        let mut stream = own.clone();
+                        if status {
+                            stream.extend_from_slice(format!("\n{RC_MARKER}137\n").as_bytes());
+                        }
+                        for ended in [false, true] {
+                            let mut sink = Sink::new(max, hold);
+                            for chunk in stream.chunks(17) {
+                                sink.push(chunk);
+                                assert!(sink.kept.len() <= max);
+                                assert!(sink.tail.len() <= STDERR_TAIL);
+                                assert!(sink.held.len() <= hold);
+                            }
+                            let drained = sink.finish(ended);
+                            assert_eq!(drained.stderr, own[..max.min(len)]);
+                            assert_eq!(drained.stderr_tail, own[len.saturating_sub(STDERR_TAIL)..]);
+                            assert_eq!(drained.truncated, len > max);
+                            assert_eq!(drained.remote_code, status.then_some(137));
+                            assert_eq!(drained.ended, ended);
+                            if hold > 0 {
+                                assert_eq!(
+                                    drained.tail,
+                                    stream[stream.len().saturating_sub(hold)..]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_line_split_at_any_byte_is_removed_before_counting_the_tail() {
+        let own: Vec<u8> = (0..=u8::MAX).cycle().take(2048).collect();
+        let status = format!("\n{RC_MARKER}143\n");
+        for split in 0..=status.len() {
+            let mut sink = Sink::new(4, STATUS_HOLD);
+            sink.push(&own);
+            sink.push(&status.as_bytes()[..split]);
+            sink.push(&status.as_bytes()[split..]);
+            let drained = sink.finish(true);
+            assert_eq!(drained.stderr, own[..4]);
+            assert_eq!(drained.stderr_tail, own[1024..]);
+            assert_eq!(drained.remote_code, Some(143));
+        }
     }
 }
