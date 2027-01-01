@@ -1121,13 +1121,11 @@ mod tests {
             for max in [0, 1, 4, 1024, 2048] {
                 for hold in [0, STATUS_HOLD] {
                     for status in [false, true] {
-                        if status && hold == 0 {
-                            continue;
-                        }
                         let mut stream = own.clone();
                         if status {
                             stream.extend_from_slice(format!("\n{RC_MARKER}137\n").as_bytes());
                         }
+                        let expected = if hold == 0 { &stream } else { &own };
                         for ended in [false, true] {
                             let mut sink = Sink::new(max, hold);
                             for chunk in stream.chunks(17) {
@@ -1137,10 +1135,13 @@ mod tests {
                                 assert!(sink.held.len() <= hold);
                             }
                             let drained = sink.finish(ended);
-                            assert_eq!(drained.stderr, own[..max.min(len)]);
-                            assert_eq!(drained.stderr_tail, own[len.saturating_sub(STDERR_TAIL)..]);
-                            assert_eq!(drained.truncated, len > max);
-                            assert_eq!(drained.remote_code, status.then_some(137));
+                            assert_eq!(drained.stderr, expected[..max.min(expected.len())]);
+                            assert_eq!(
+                                drained.stderr_tail,
+                                expected[expected.len().saturating_sub(STDERR_TAIL)..]
+                            );
+                            assert_eq!(drained.truncated, expected.len() > max);
+                            assert_eq!(drained.remote_code, (status && hold > 0).then_some(137));
                             assert_eq!(drained.ended, ended);
                             if hold > 0 {
                                 assert_eq!(
@@ -1151,6 +1152,30 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_or_nontrailing_status_text_stays_in_the_stderr_tail() {
+        let own = vec![b'x'; 2 * STDERR_TAIL];
+        for ending in [
+            format!("\n{RC_MARKER}143"),
+            format!("\n{RC_MARKER}\n"),
+            format!("\n{RC_MARKER}143\nssh diagnostic\n"),
+        ] {
+            let mut stream = own.clone();
+            stream.extend_from_slice(ending.as_bytes());
+            for ended in [false, true] {
+                let mut sink = Sink::new(4, STATUS_HOLD);
+                for chunk in stream.chunks(17) {
+                    sink.push(chunk);
+                }
+                let drained = sink.finish(ended);
+                assert_eq!(drained.stderr, b"xxxx");
+                assert_eq!(drained.stderr_tail, stream[stream.len() - STDERR_TAIL..]);
+                assert!(drained.truncated);
+                assert_eq!(drained.remote_code, None);
             }
         }
     }

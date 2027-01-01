@@ -1421,9 +1421,13 @@ pub trait Executor {
     /// - **Standard error stays with the channel**, drained for its whole
     ///   life so the command never blocks on it: the first
     ///   `limits.max_stderr` bytes of the command's own standard error are
-    ///   kept for [`Channel::wait`], the rest discarded and noted. Over SSH the
-    ///   wrapper's trailing exit-status line is removed and supplies the exit
-    ///   code, so a remote `255` is the command's.
+    ///   kept for [`ChannelExit::stderr`], and the last at most 1,024 bytes
+    ///   are kept independently for [`ChannelExit::stderr_tail`]. Discarding
+    ///   bytes past the prefix limit is noted in
+    ///   [`ChannelExit::stderr_truncated`]. Over SSH the wrapper's trailing
+    ///   exit-status line is removed first and supplies the exit code, so a
+    ///   remote `255` is the command's. What SSH writes after the command
+    ///   starts cannot be distinguished from the command's own output.
     ///
     /// `identity` resolves exactly as it does for [`Executor::run`], at the
     /// same resolution site: no prefix for [`Identity::Operator`], `sudo` for
